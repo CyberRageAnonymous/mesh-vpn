@@ -43,7 +43,7 @@ npm run dist:win
 npm run dist:mac
 ```
 
-Linux targets AppImage + tar.gz. Windows targets NSIS. macOS targets dmg + zip (arm64 via `macos-latest`, x64 via `macos-15-intel`). Packaging uses `electron-builder.yml` and bundles `dist/`, `electron/`, and `resources/bin` + `resources/default-nodes.json`.
+Linux targets AppImage + tar.gz. Windows targets NSIS. macOS targets dmg + zip (arm64 and x64, both packaged on Intel runners). Packaging uses `electron-builder.yml` and bundles `dist/`, `electron/`, and `resources/bin` + `resources/default-nodes.json`.
 
 If you need a local proxy-only run instead of TUN, set `MESH_PROXY_ONLY=1` before starting. Normal mode uses a TUN route.
 

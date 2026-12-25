@@ -3,7 +3,7 @@
 // Usage: node scripts/fetch-core.mjs [--platform linux|darwin|win32] [--arch x64|arm64] [--force]
 
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -82,8 +82,9 @@ async function main() {
   const binDir = process.env.MESH_CORE_DIR || path.join(ROOT, "resources", "bin");
   const outFile = path.join(binDir, binary);
   mkdirSync(binDir, { recursive: true });
+  const sameTarget = platform === process.platform && arch === process.arch;
 
-  if (!force && existsSync(outFile)) {
+  if (sameTarget && !force && existsSync(outFile)) {
     const check = spawnSync(outFile, ["version"], { encoding: "utf8", timeout: 10_000 });
     if (check.status === 0 && `${check.stdout || ""}${check.stderr || ""}`.includes(VERSION)) {
       console.log(`[core] ${path.relative(ROOT, outFile)} already reports ${VERSION}; skipping.`);
@@ -112,13 +113,23 @@ async function main() {
     if (!found) throw new Error(`Archive ${name} did not contain ${binary}`);
     copyFileSync(found, outFile);
     if (platform !== "win32") chmodSync(outFile, 0o755);
-
-    const versionCheck = spawnSync(outFile, ["version"], { encoding: "utf8", timeout: 15_000 });
-    if (versionCheck.status !== 0 || !`${versionCheck.stdout || ""}${versionCheck.stderr || ""}`.includes(VERSION)) {
-      throw new Error(`Downloaded core did not start correctly: ${(versionCheck.stderr || versionCheck.stdout || "").trim()}`);
-    }
     console.log(`[core] installed ${path.relative(ROOT, outFile)}`);
-    console.log((versionCheck.stdout || "").split("\n").slice(0, 2).join("\n"));
+
+    if (!sameTarget) {
+      // I sometimes package arm64 macOS on an Intel runner, so the downloaded
+      // core can't execute on this host. Still check it is a real binary.
+      const header = readFileSync(outFile).subarray(0, 4).toString("hex");
+      if (header !== "cffaedfe" && header !== "cafebabe" && header !== "7f454c46" && header !== "4d5a") {
+        throw new Error(`Downloaded core for ${platform}-${arch} is not a recognised executable.`);
+      }
+      console.log(`[core] cross-target ${platform}-${arch}; skipped running it on ${process.platform}-${process.arch}.`);
+    } else {
+      const versionCheck = spawnSync(outFile, ["version"], { encoding: "utf8", timeout: 15_000 });
+      if (versionCheck.status !== 0 || !`${versionCheck.stdout || ""}${versionCheck.stderr || ""}`.includes(VERSION)) {
+        throw new Error(`Downloaded core did not start correctly: ${(versionCheck.stderr || versionCheck.stdout || "").trim()}`);
+      }
+      console.log((versionCheck.stdout || "").split("\n").slice(0, 2).join("\n"));
+    }
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
