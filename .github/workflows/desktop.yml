@@ -37,8 +37,8 @@ jobs:
             artifact_paths: |
               release/*-setup.exe
           # The arm64 runner kept sitting in the queue, so I cross-build arm64 on
-          # the Intel runner. TARGET_ARCH=arm64 fetches the darwin-arm64 core without
-          # trying to run it on the x64 host.
+          # the Intel runner: tests use the native x64 core, then the workflow
+          # swaps in the arm64 core right before packaging.
           - runner: macos-15-intel
             label: macOS arm64
             builder_args: --mac --arm64
@@ -69,25 +69,29 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # fetch:core picks the runner OS plus the matrix target arch: Linux and
-      # macOS get sing-box, Windows gets sing-box.exe. Native targets also run
-      # `sing-box version` as a sanity check.
-      - name: Fetch sing-box core
+      # fetch:core picks the runner OS/arch, so the native x64 core is what the
+      # desktop tests exercise on every job (including the Intel runner that
+      # packages the arm64 mac build).
+      - name: Fetch sing-box core for this runner
         run: npm run fetch:core
-        env:
-          TARGET_ARCH: ${{ matrix.target_arch }}
-
-      - name: Verify bundled core
-        shell: bash
-        run: |
-          ls -lh resources/bin/
-          test -n "$(ls -A resources/bin)"
 
       - name: Build UI
         run: npm run build:ui
 
       - name: Test desktop
         run: npm run test:desktop
+
+      # The arm64 mac job runs on an Intel runner, so swap in the arm64 core
+      # after the native tests pass and before electron-builder packages it.
+      - name: Fetch target-arch core for packaging
+        if: matrix.target_arch != 'x64'
+        run: node scripts/fetch-core.mjs --arch ${{ matrix.target_arch }} --force
+
+      - name: Verify bundled core
+        shell: bash
+        run: |
+          ls -lh resources/bin/
+          test -n "$(ls -A resources/bin)"
 
       # I don't have Apple/Windows certificates, so these packages are unsigned
       # test builds. On macOS the app still gets an ad-hoc signature so arm64
