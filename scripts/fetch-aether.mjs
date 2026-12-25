@@ -1,0 +1,310 @@
+#!/usr/bin/env node
+// Fetches the official Aether CLI into resources/bin for desktop builds and
+// into Android jniLibs as libaether.so. The desktop app runs it as the free
+// built-in WARP engine behind a local SOCKS5 listener.
+// Usage:
+//   node scripts/fetch-aether.mjs [--platform linux|darwin|win32] [--arch x64|arm64] [--force]
+//   node scripts/fetch-aether.mjs --android [--abi arm64-v8a,armeabi-v7a,x86_64] [--force]
+
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const VERSION = process.env.AETHER_VERSION || "2.5.0";
+const RELEASE_URL = `https://github.com/CluvexStudio/Aether/releases/download/v${VERSION}`;
+
+// Pinned checksums for the release I vendor. If AETHER_VERSION is bumped, the
+// script falls back to the SHA256SUMS.txt published in the same release.
+const CHECKSUMS = {
+  "aether-android-arm64.tar.gz": "24e5ada7cab528da4c876c6686c3b67f3500a70e4a146139f18a620800c12c5f",
+  "aether-android-armv7.tar.gz": "15b30531c8357da2181f693cd4d5cc99f17db03b1b8c0f1f3493b41e73ea4581",
+  "aether-android-x86_64.tar.gz": "5e821701ff77fb083f36101e3a7ed8417a38c407e204e5ff4b270c08221652df",
+  "aether-linux-x86_64.tar.gz": "9568f2a608bc8807edd8e9730199905748b45cf4751d460570fa99045db74ca3",
+  "aether-linux-arm64.tar.gz": "5ec83bc752b77d5413e6699ec1e4b734d6ceeded238be911a2dbd08f314cb679",
+  "aether-macos-x86_64.tar.gz": "0658c11e825fa57c08476575c26ac6b8b612f9e122e863ff79dc4351796b69a4",
+  "aether-macos-arm64.tar.gz": "5fc34b2d784584434363870ed80532a73c075f9cb8408613cf664ebf42816158",
+  "aether-windows-x86_64.zip": "5e1200abf0c4ad0ed26677d4af8622b08aa4adb8005abd9bd28ed1e03102ed0e",
+};
+
+const ANDROID_ABIS = {
+  "arm64-v8a": { archive: "aether-android-arm64.tar.gz" },
+  "armeabi-v7a": { archive: "aether-android-armv7.tar.gz" },
+  "x86_64": { archive: "aether-android-x86_64.tar.gz" },
+};
+
+function usage() {
+  console.log("Usage:");
+  console.log("  node scripts/fetch-aether.mjs [--platform linux|darwin|win32] [--arch x64|arm64] [--force]");
+  console.log("  node scripts/fetch-aether.mjs --android [--abi arm64-v8a,armeabi-v7a,x86_64] [--force]");
+}
+
+function parseArgs(argv) {
+  const out = {
+    android: false,
+    platform: process.env.TARGET_OS || process.platform,
+    arch: process.env.TARGET_ARCH || process.arch,
+    abis: [],
+    force: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--force") out.force = true;
+    else if (arg === "--android") out.android = true;
+    else if (arg === "--platform" || arg === "--os") out.platform = argv[++i];
+    else if (arg === "--arch") out.arch = argv[++i];
+    else if (arg === "--abi") {
+      const value = argv[++i] || "";
+      for (const item of value.split(",")) {
+        if (item.trim()) out.abis.push(item.trim());
+      }
+    } else if (arg === "--help" || arg === "-h") {
+      usage();
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (!out.android) {
+    const platformAliases = { windows: "win32", macos: "darwin", mac: "darwin", darwin: "darwin", linux: "linux", win32: "win32" };
+    const archAliases = { x64: "x64", amd64: "x64", arm64: "arm64", aarch64: "arm64" };
+    out.platform = platformAliases[String(out.platform).toLowerCase()];
+    out.arch = archAliases[String(out.arch).toLowerCase()];
+    if (!out.platform) throw new Error(`Unsupported platform: ${out.platform}`);
+    if (!out.arch) throw new Error(`Unsupported arch: ${out.arch}`);
+  } else if (out.abis.length === 0) {
+    out.abis = Object.keys(ANDROID_ABIS);
+  }
+  for (const abi of out.abis) {
+    if (!ANDROID_ABIS[abi]) throw new Error(`Unsupported Android ABI: ${abi}`);
+  }
+  return out;
+}
+
+function desktopTarget(platform, arch) {
+  if (platform === "linux" && arch === "x64") {
+    return {
+      archive: "aether-linux-x86_64.tar.gz",
+      binary: "aether",
+      dest: path.join(ROOT, "resources", "bin", "aether"),
+      licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      kind: "elf",
+    };
+  }
+  if (platform === "linux" && arch === "arm64") {
+    return {
+      archive: "aether-linux-arm64.tar.gz",
+      binary: "aether",
+      dest: path.join(ROOT, "resources", "bin", "aether"),
+      licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      kind: "elf",
+    };
+  }
+  if (platform === "darwin" && arch === "x64") {
+    return {
+      archive: "aether-macos-x86_64.tar.gz",
+      binary: "aether",
+      dest: path.join(ROOT, "resources", "bin", "aether"),
+      licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      kind: "macho",
+    };
+  }
+  if (platform === "darwin" && arch === "arm64") {
+    return {
+      archive: "aether-macos-arm64.tar.gz",
+      binary: "aether",
+      dest: path.join(ROOT, "resources", "bin", "aether"),
+      licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      kind: "macho",
+    };
+  }
+  if (platform === "win32" && arch === "x64") {
+    return {
+      archive: "aether-windows-x86_64.zip",
+      binary: "aether.exe",
+      dest: path.join(ROOT, "resources", "bin", "aether.exe"),
+      licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      kind: "pe",
+    };
+  }
+  throw new Error(`No Aether build for ${platform}-${arch}`);
+}
+
+function androidTarget(abi) {
+  const entry = ANDROID_ABIS[abi];
+  return {
+    archive: entry.archive,
+    binary: "aether",
+    dest: path.join(ROOT, "android", "app", "src", "main", "jniLibs", abi, "libaether.so"),
+    licenses: path.join(ROOT, "android", "app", "src", "main", "assets", "aether", "LICENSES"),
+    kind: "elf",
+  };
+}
+
+function findBinary(dir, name) {
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    const stat = statSync(full);
+    if (stat.isDirectory()) {
+      const found = findBinary(full, name);
+      if (found) return found;
+    } else if (entry === name) {
+      return full;
+    }
+  }
+  return null;
+}
+
+function findLicensesDir(dir) {
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      if (entry === "LICENSES") return full;
+      const found = findLicensesDir(full);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function headerHex(bytes) {
+  return Buffer.from(bytes.subarray(0, 4)).toString("hex");
+}
+
+function validHeader(bytes, kind) {
+  const header = headerHex(bytes);
+  if (kind === "elf") return header === "7f454c46";
+  if (kind === "macho") return ["cffaedfe", "cafebabe", "feedfacf", "feedface"].includes(header);
+  if (kind === "pe") return header === "4d5a";
+  return false;
+}
+
+async function download(url) {
+  const response = await fetch(url, {
+    redirect: "follow",
+    headers: { "User-Agent": "MeshVPN-build/0.1.0" },
+    signal: AbortSignal.timeout(180_000),
+  });
+  if (!response.ok) throw new Error(`Download failed (${response.status}) for ${url}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+let publishedSums = null;
+async function expectedSha(archive) {
+  if (CHECKSUMS[archive]) return CHECKSUMS[archive];
+  if (!publishedSums) {
+    const bytes = await download(`${RELEASE_URL}/SHA256SUMS.txt`);
+    publishedSums = new Map();
+    for (const line of bytes.toString("utf8").split(/\r?\n/)) {
+      const match = line.trim().match(/^([0-9a-f]{64})\s+\*?(.+)$/i);
+      if (match) publishedSums.set(match[2].trim(), match[1].toLowerCase());
+    }
+  }
+  const sha = publishedSums.get(archive);
+  if (!sha) throw new Error(`No published checksum for ${archive}`);
+  return sha;
+}
+
+function sameTarget(platform, arch) {
+  return !process.env.TARGET_OS && !process.env.TARGET_ARCH && platform === process.platform && arch === process.arch;
+}
+
+async function fetchOne(target, { force, runnable, platform, arch }) {
+  const label = path.relative(ROOT, target.dest);
+  if (!force && existsSync(target.dest)) {
+    const existing = readFileSync(target.dest);
+    if (validHeader(existing, target.kind)) {
+      if (runnable) {
+        const check = spawnSync(target.dest, ["-v"], { encoding: "utf8", timeout: 10_000 });
+        const output = `${check.stdout || ""}${check.stderr || ""}`;
+        if (check.status === 0 && output.toLowerCase().includes("aether") && output.includes(VERSION)) {
+          console.log(`[aether] ${label} already reports ${VERSION}; skipping.`);
+          console.log(output.trim().split("\n").slice(0, 1).join("\n"));
+          return;
+        }
+      } else {
+        console.log(`[aether] ${label} already present; skipping.`);
+        return;
+      }
+    }
+  }
+
+  const expected = await expectedSha(target.archive);
+  const temp = mkdtempSync(path.join(tmpdir(), "mesh-aether-"));
+  try {
+    console.log(`[aether] downloading ${target.archive}`);
+    const archivePath = path.join(temp, target.archive);
+    const bytes = await download(`${RELEASE_URL}/${target.archive}`);
+    writeFileSync(archivePath, bytes);
+    const actual = createHash("sha256").update(bytes).digest("hex");
+    if (actual !== expected) {
+      throw new Error(`Checksum mismatch for ${target.archive}: expected ${expected}, got ${actual}`);
+    }
+    console.log(`[aether] ${bytes.length} bytes, sha256 ${actual} verified`);
+
+    const extractDir = path.join(temp, "extract");
+    mkdirSync(extractDir, { recursive: true });
+    // bsdtar on Windows and tar on Linux/macOS both read zip and tar.gz.
+    const extracted = spawnSync("tar", ["-xf", archivePath, "-C", extractDir], { encoding: "utf8", timeout: 120_000 });
+    if (extracted.status !== 0) {
+      throw new Error(`Could not extract ${target.archive}: ${(extracted.stderr || extracted.stdout || "").trim()}`);
+    }
+    const found = findBinary(extractDir, target.binary);
+    if (!found) throw new Error(`Archive ${target.archive} did not contain ${target.binary}`);
+    const binaryBytes = readFileSync(found);
+    if (!validHeader(binaryBytes, target.kind)) {
+      throw new Error(`${target.binary} from ${target.archive} is not a recognised executable.`);
+    }
+    mkdirSync(path.dirname(target.dest), { recursive: true });
+    copyFileSync(found, target.dest);
+    if (target.kind !== "pe") chmodSync(target.dest, 0o755);
+    console.log(`[aether] installed ${label}`);
+
+    const licensesDir = findLicensesDir(extractDir);
+    if (licensesDir) {
+      mkdirSync(path.dirname(target.licenses), { recursive: true });
+      cpSync(licensesDir, target.licenses, { recursive: true, force: true });
+      console.log(`[aether] licenses copied to ${path.relative(ROOT, target.licenses)}`);
+    } else {
+      console.warn(`[aether] warning: no LICENSES folder in ${target.archive}`);
+    }
+
+    if (runnable) {
+      const check = spawnSync(target.dest, ["-v"], { encoding: "utf8", timeout: 15_000 });
+      const output = `${check.stdout || ""}${check.stderr || ""}`;
+      if (check.status !== 0 || !output.toLowerCase().includes("aether") || !output.includes(VERSION)) {
+        throw new Error(`Aether did not start correctly: ${output.trim() || `exit ${check.status}`}`);
+      }
+      console.log(output.trim().split("\n").slice(0, 1).join("\n"));
+    } else if (platform) {
+      console.log(`[aether] cross-target ${platform}-${arch}; skipped running it on ${process.platform}-${process.arch}.`);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.android) {
+    for (const abi of args.abis) {
+      await fetchOne(androidTarget(abi), { force: args.force, runnable: false });
+    }
+    return;
+  }
+  const target = desktopTarget(args.platform, args.arch);
+  await fetchOne(target, {
+    force: args.force,
+    runnable: sameTarget(args.platform, args.arch),
+    platform: args.platform,
+    arch: args.arch,
+  });
+}
+
+main().catch((err) => {
+  console.error(`[aether] ${err?.message || err}`);
+  process.exit(1);
+});

@@ -75,19 +75,24 @@ jobs:
       - name: Fetch sing-box core for this runner
         run: npm run fetch:core
 
+      - name: Fetch Aether WARP engine for this runner
+        run: npm run fetch:aether
+
       - name: Build UI
         run: npm run build:ui
 
       - name: Test desktop
         run: npm run test:desktop
 
-      # The arm64 mac job runs on an Intel runner, so swap in the arm64 core
-      # after the native tests pass and before electron-builder packages it.
-      - name: Fetch target-arch core for packaging
+      # The arm64 mac job runs on an Intel runner, so swap in the arm64 cores
+      # after the native tests pass and before electron-builder packages them.
+      - name: Fetch target-arch cores for packaging
         if: matrix.target_arch != 'x64'
-        run: node scripts/fetch-core.mjs --arch ${{ matrix.target_arch }} --force
+        run: |
+          node scripts/fetch-core.mjs --arch ${{ matrix.target_arch }} --force
+          node scripts/fetch-aether.mjs --arch ${{ matrix.target_arch }} --force
 
-      - name: Verify bundled core
+      - name: Verify bundled cores
         shell: bash
         run: |
           ls -lh resources/bin/

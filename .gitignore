@@ -22,6 +22,8 @@ release/
 
 # engine binaries (fetched per platform)
 resources/bin/
+android/app/src/main/jniLibs/
+android/app/src/main/assets/aether/
 worker/.wrangler/
 worker/.dev.vars
 

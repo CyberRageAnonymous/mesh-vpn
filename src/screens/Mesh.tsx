@@ -126,6 +126,66 @@ function RelayCard({
   );
 }
 
+function WarpCard({
+  node,
+  selected,
+  live,
+  onSelect,
+}: {
+  node: MeshNode;
+  selected: boolean;
+  live: boolean;
+  onSelect: () => void;
+}) {
+  // I keep WARP separate from my relays. It is built in, so I never probe
+  // it, ping it, or offer to remove it.
+  const statusText = live ? "Connected" : selected ? "Ready · no setup" : "Free · built in";
+  return (
+    <article className={`glass node-card${selected ? " is-selected" : ""}`}>
+      <button
+        type="button"
+        className="node-main"
+        onClick={onSelect}
+        aria-pressed={selected}
+        aria-label={selected ? `${node.name} is selected` : `Select ${node.name}`}
+      >
+        <span
+          className="node-orb"
+          aria-hidden="true"
+          style={{
+            background: "linear-gradient(140deg, hsl(42 72% 58%), hsl(190 78% 52%))",
+          }}
+        >
+          {nodeInitials(node.name)}
+        </span>
+        <span className="node-text">
+          <span className="node-name">
+            {node.name}
+            {live ? <span className="live-badge">LIVE</span> : null}
+          </span>
+          <span className="node-addr" style={{ display: "block" }}>
+            Free Cloudflare WARP · no account
+          </span>
+          <span className="node-status">
+            <span className="status-dot on" aria-hidden="true" />
+            {statusText}
+          </span>
+        </span>
+        {selected ? (
+          <span className="node-check" aria-hidden="true">
+            <Check size={14} strokeWidth={3} />
+          </span>
+        ) : null}
+      </button>
+      <div className="node-foot">
+        <span className="proto-chip">FREE</span>
+        <span className="proto-chip">WARP</span>
+        <span className="proto-chip">BUILT IN</span>
+      </div>
+    </article>
+  );
+}
+
 export function MeshScreen({
   state,
   actions,
@@ -137,8 +197,11 @@ export function MeshScreen({
 }) {
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
-  const onlineCount = state.nodes.filter((n) => state.health[n.id]?.status === "online").length;
-  const anyChecking = state.nodes.some((n) => state.health[n.id]?.status === "checking");
+  // WARP sits apart from my relays. I count and test relays only here.
+  const relays = state.nodes.filter((n) => n.kind !== "warp");
+  const warpNode = state.nodes.find((n) => n.kind === "warp") ?? null;
+  const onlineCount = relays.filter((n) => state.health[n.id]?.status === "online").length;
+  const anyChecking = relays.some((n) => state.health[n.id]?.status === "checking");
   const testing = actions.isPending("testNodes") || anyChecking;
   const refreshing = actions.isPending("refreshSubscriptions");
   const updating = actions.isPending("updateSettings");
@@ -161,7 +224,9 @@ export function MeshScreen({
       <header className="rise" style={{ "--d": 0 } as CSSProperties}>
         <h1 className="page-title">Mesh Network</h1>
         <p className="page-sub tnum">
-          {state.nodes.length} relay{state.nodes.length === 1 ? "" : "s"} · {onlineCount} online
+          {relays.length === 0
+            ? "Free Aether WARP ready · no relay needed"
+            : `${relays.length} relay${relays.length === 1 ? "" : "s"} · ${onlineCount} online · free WARP built in`}
         </p>
       </header>
 
@@ -173,7 +238,7 @@ export function MeshScreen({
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="smart-title">Smart Route</div>
             <p className="smart-copy">
-              Picks the fastest live relay and switches automatically when one drops.
+              Picks the fastest live relay, or falls back to free Aether WARP.
             </p>
           </div>
           <Switch
@@ -186,7 +251,7 @@ export function MeshScreen({
         <div className="failover-row">
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="setting-name" style={{ fontSize: 14 }}>Auto Failover</div>
-            <div className="setting-desc">If the live relay dies, move to the next fastest one.</div>
+            <div className="setting-desc">If the live connection dies, move to the next relay or Aether WARP.</div>
           </div>
           <Switch
             checked={state.settings.autoFailover}
@@ -202,8 +267,8 @@ export function MeshScreen({
           type="button"
           className="btn btn-glass grow"
           onClick={() => void actions.testNodes()}
-          disabled={testing || state.nodes.length === 0}
-          aria-label="Test all relays"
+          disabled={testing || relays.length === 0}
+          aria-label="Test relays"
         >
           {testing ? (
             <LoaderCircle className="spin" size={18} aria-hidden="true" />
@@ -239,10 +304,11 @@ export function MeshScreen({
           <div className="path-orb" aria-hidden="true">
             <Waypoints size={24} strokeWidth={1.9} />
           </div>
-          <h2 className="empty-title">No relays yet</h2>
+          <h2 className="empty-title">No nodes yet</h2>
           <p className="empty-copy">
-            Mesh needs at least one edge relay to carry your traffic. Add one from a link you
-            already have, import a subscription, or type the details in yourself.
+            This should not happen — free Aether WARP is built in and needs no setup. If you
+            land here, add an edge relay from a link you already have, import a subscription,
+            or type the details in yourself.
           </p>
           <div className="empty-actions">
             <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenAdd("link")}>
@@ -255,8 +321,18 @@ export function MeshScreen({
         </section>
       ) : (
         <div className="node-list">
-          {state.nodes.map((node, i) => (
-            <div key={node.id} className="rise" style={{ "--d": 3 + i } as CSSProperties}>
+          {warpNode ? (
+            <div className="rise" style={{ "--d": 3 } as CSSProperties}>
+              <WarpCard
+                node={warpNode}
+                selected={state.activeNodeId === warpNode.id}
+                live={state.status === "connected" && state.traffic.activeNodeId === warpNode.id}
+                onSelect={() => handleSelect(warpNode.id)}
+              />
+            </div>
+          ) : null}
+          {relays.map((node, i) => (
+            <div key={node.id} className="rise" style={{ "--d": 4 + i } as CSSProperties}>
               <RelayCard
                 node={node}
                 health={state.health[node.id]}
@@ -298,8 +374,9 @@ export function MeshScreen({
       <aside className="glass note-card rise" style={{ "--d": 5 } as CSSProperties}>
         <Info size={18} strokeWidth={2.1} aria-hidden="true" style={{ color: "var(--cyan)", flex: "none", marginTop: 1 }} />
         <p className="note-text">
-          Edge relays carry TCP over WebSocket. UDP falls back to TCP, so calls and games still
-          work — just with a little extra patience.
+          Free Aether WARP runs over Cloudflare MASQUE via Aether, no account needed. My edge
+          relays carry TCP over WebSocket, so UDP falls back to TCP on a relay — calls and
+          games still work, just with a little extra patience.
         </p>
       </aside>
     </div>

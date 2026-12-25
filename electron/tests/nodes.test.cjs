@@ -126,7 +126,8 @@ test("mergeSubscription replaces only nodes from that subscription", () => {
   const a = nodes.parseVlessLink(link("", "Sub A"), { source: "subscription", subscriptionId: nodes.subscriptionIdFor(url) });
   const b = nodes.parseVlessLink(link("", "Sub B").replace(":443", ":8443"), { source: "subscription", subscriptionId: nodes.subscriptionIdFor(url) });
   nodes.mergeSubscription(store, url, [a]);
-  assert.equal(store.state.nodes.length, 2);
+  assert.equal(store.state.nodes.length, 3);
+  assert.equal(store.state.nodes[0].id, "aether-warp");
   assert.ok(store.state.nodes.some((n) => n.id === manual.id));
   assert.ok(store.state.nodes.some((n) => n.name === "Sub A"));
   assert.equal(store.state.subscriptions.length, 1);
@@ -134,7 +135,8 @@ test("mergeSubscription replaces only nodes from that subscription", () => {
 
   const c = nodes.parseVlessLink(link("", "Sub C").replace(UUID, UUID2), { source: "subscription", subscriptionId: nodes.subscriptionIdFor(url) });
   nodes.mergeSubscription(store, url, [b, c]);
-  assert.equal(store.state.nodes.length, 3);
+  assert.equal(store.state.nodes.length, 4);
+  assert.equal(store.state.nodes[0].id, "aether-warp");
   assert.ok(store.state.nodes.some((n) => n.id === manual.id));
   assert.ok(!store.state.nodes.some((n) => n.name === "Sub A"));
   assert.deepEqual(store.state.nodes.filter((n) => n.subscriptionId).map((n) => n.name).sort(), ["Sub B", "Sub C"]);

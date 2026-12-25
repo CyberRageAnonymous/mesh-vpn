@@ -1,23 +1,25 @@
 # Mesh VPN
 
-Mesh VPN is my free, self-hosted VPN project. You run your own relay on Cloudflare Workers (free tier), and the app connects to it over VLESS + WebSocket + TLS on port 443. No VPS, no paid relay, no accounts inside the app.
+Mesh VPN is my free, self-hosted VPN project. It ships with a built-in free Cloudflare WARP mode (Aether) that needs no account or config, and you can also run your own relay on Cloudflare Workers (free tier) over VLESS + WebSocket + TLS on port 443. No VPS, no paid relay, no accounts inside the app.
 
-It has the same Liquid Glass UI on desktop and Android. The app can test relays, pick the fastest one, and fail over automatically when the live relay drops.
+It has the same calm Liquid Glass UI on desktop and Android. The app can test relays, pick the fastest live relay, use free WARP when you have no relays or they are offline, and fail over automatically when the live connection drops.
 
 ![Mesh VPN](resources/brand/icon.png)
 
 ## What it does
 
-- Runs a VLESS + WS + TLS relay on a Cloudflare Worker (`worker/`).
-- Connects from desktop (Electron + sing-box) and Android (Xray-core via `libv2ray.aar` + `hev-socks5-tunnel.aar`).
+- Free built-in **Aether WARP** node: no account, no config, no relay needed. It runs the official `CluvexStudio/Aether` CLI (`v2.5.0`) locally and routes the tunnel through Cloudflare MASQUE.
+- Fast WARP path: the app skips Aether's interactive questions, keeps the WARP identity + last gateway cache between runs, uses `--quick-reconnect --turbo -4`, and boots Aether together with the local tunnel core so cached connects finish in a few seconds instead of re-registering and scanning every time.
+- Runs a VLESS + WS + TLS relay on a Cloudflare Worker (`worker/`) for when you want your own edge.
+- Connects from desktop (Electron + sing-box) and Android (Xray-core via `libv2ray.aar` + `hev-socks5-tunnel.aar`). WARP is just another outbound behind the same TUN, kill switch, stats and logs.
 - Imports relays from a subscription URL, a `vless://` link, or manual entry.
-- Smart Route picks the fastest live relay. Auto failover moves the session if the current relay dies.
-- Health checks hit `https://<relay-host>:443/health?probe=1` and show latency/colo when available.
+- Smart Route picks the fastest live relay, or falls back to Aether WARP when no relay is online. Auto failover moves between relays and WARP in both directions.
+- Health checks hit `https://<relay-host>:443/health?probe=1` and show latency/colo when available. WARP colo comes from Aether's exit log.
 - Redacts UUIDs, subscription URLs, and tokens from logs. No analytics, no telemetry.
 
 ## What it does not ship with
 
-There are no baked-in relays and no Cloudflare credentials in this repo. `resources/default-nodes.json` is empty on purpose. Real use means you deploy your own Worker, then import your own subscription URL or link.
+There are no baked-in relays and no Cloudflare credentials in this repo. `resources/default-nodes.json` is empty on purpose. Real relay use means you deploy your own Worker, then import your own subscription URL or link. The Aether binary is not committed either — the fetch scripts download the pinned official release and verify its SHA-256 during builds.
 
 ## Quick start (desktop)
 
@@ -26,14 +28,18 @@ Requirements: Node 22+.
 ```bash
 npm install
 npm run fetch:core
+npm run fetch:aether
 npm run dev
 ```
 
 - `npm run fetch:core` downloads the official sing-box `1.14.11` binary into `resources/bin/` for your platform.
+- `npm run fetch:aether` downloads the pinned official Aether `v2.5.0` binary + license files into `resources/bin/` (checksum verified). Without it the app still runs relays, and picking Aether WARP shows a clear "engine is missing" error.
 - `npm run dev` starts Vite. Browser preview uses the built-in demo host (`mockHost`) so the UI can be worked on without a real tunnel. The demo never ships fake nodes through the real desktop host.
 - `npm start` builds the UI and launches Electron.
 - `npm run build:ui` runs TypeScript checks and builds `dist/`.
 - `npm run test:desktop` runs the desktop unit tests.
+
+Aether keeps its WARP identity and last working gateway in `<dataDir>/aether/` (`warp-masque.toml` + `warp-masque-lastconn.toml`), so disconnects and app restarts keep the fast cached reconnect path.
 
 Desktop packaging (output goes to `release/`):
 
@@ -43,16 +49,16 @@ npm run dist:win
 npm run dist:mac
 ```
 
-Linux targets AppImage + tar.gz. Windows targets NSIS. macOS targets dmg + zip (arm64 and x64, both packaged on Intel runners). Packaging uses `electron-builder.yml` and bundles `dist/`, `electron/`, and `resources/bin` + `resources/default-nodes.json`.
+Linux targets AppImage + tar.gz. Windows targets NSIS. macOS targets dmg + zip (arm64 and x64, both packaged on Intel runners). Packaging uses `electron-builder.yml` and bundles `dist/`, `electron/`, `resources/bin` (sing-box + Aether + licenses) and `resources/default-nodes.json`.
 
-If you need a local proxy-only run instead of TUN, set `MESH_PROXY_ONLY=1` before starting. Normal mode uses a TUN route.
+If you need a local proxy-only run instead of TUN, set `MESH_PROXY_ONLY=1` before starting. Normal mode uses a TUN route. WARP works in both modes.
 
 ## GitHub Actions builds
 
 I don't build on my laptop. Every push to `main` runs two workflows and uploads artifacts:
 
-- `Build` tests the desktop app and worker, and uploads the Android debug APK as `mesh-vpn-debug-apk`.
-- `Desktop builds` packages `mesh-vpn-linux-x64` (AppImage + tar.gz), `mesh-vpn-windows-x64` (NSIS setup exe), `mesh-vpn-macos-arm64` (dmg + zip), and `mesh-vpn-macos-x64` (dmg + zip).
+- `Build` tests the desktop app and worker, builds the Android debug APK with Aether WARP inside, and uploads it as `mesh-vpn-debug-apk`.
+- `Desktop builds` packages `mesh-vpn-linux-x64` (AppImage + tar.gz), `mesh-vpn-windows-x64` (NSIS setup exe), `mesh-vpn-macos-arm64` (dmg + zip), and `mesh-vpn-macos-x64` (dmg + zip), each with the matching sing-box + Aether binaries bundled.
 
 Download them from the Artifacts section of the run. These are unsigned test builds: Windows SmartScreen will warn, and the macOS app is only ad-hoc signed, so right-click -> Open the first time. If macOS still refuses to launch it, clear the quarantine flag:
 
@@ -74,6 +80,7 @@ Build:
 
 ```bash
 npm install
+npm run fetch:aether:android
 npm run build:ui
 npm run sync:android
 cd android
@@ -84,8 +91,10 @@ The APK lands at `android/app/build/outputs/apk/debug/app-debug.apk`.
 
 Notes:
 
+- `npm run fetch:aether:android` drops the pinned Aether `v2.5.0` binary into `android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaether.so` with its licenses in `assets/aether/LICENSES/`. CI runs this automatically. The binaries are gitignored, so a fresh local checkout needs the fetch step first. It adds roughly 60 MB to the debug APK because native libs are kept uncompressed for sideloading.
+- On Android, Aether runs from `nativeLibraryDir` as `libaether.so`, serves a local SOCKS5 port, and Xray's `proxy` outbound points at it. Identity + last gateway live in the app's private `files/aether/` folder.
 - `npm run sync:android` copies `dist/` into `android/app/src/main/assets/www/` (the WebView loads the same UI bundle).
-- Android uses a `VpnService`-based tunnel. The first connect asks for VPN permission. You need an emulator or a physical device.
+- Android uses a `VpnService`-based tunnel. The first connect asks for VPN permission. You need an emulator or a physical device. The Aether path execs the bundled native binary, so test that on your device before relying on it.
 - The engine is Xray-core (`libv2ray.aar`) plus `hev-socks5-tunnel.aar` in `android/app/libs/`.
 - Release build: `./gradlew assembleRelease`. It signs with debug if no release keystore is configured. To sign a real release, set `MESH_KEYSTORE`, `MESH_KEYSTORE_PASSWORD`, `MESH_KEY_ALIAS`, and `MESH_KEY_PASSWORD` (or matching Gradle properties).
 
@@ -123,9 +132,9 @@ The Worker subscription endpoint (`GET /sub?token=...`) returns base64 text with
 
 ## Privacy
 
-- UUIDs, subscription URLs, and tokens are redacted from logs/diagnostics.
+- UUIDs, subscription URLs, tokens, and Aether log tails are redacted from logs/diagnostics.
 - No analytics and no telemetry.
-- Your relay is your own Cloudflare Worker account.
+- Your relay is your own Cloudflare Worker account. Aether WARP registers a free anonymous WARP device identity stored only on your device.
 
 ## Project layout
 
@@ -135,7 +144,7 @@ The Worker subscription endpoint (`GET /sub?token=...`) returns base64 text with
 |-- electron/             # Desktop shell, sing-box engine, RPC/controller, tests
 |-- android/              # Android app (WebView + VpnService + Xray/hev-socks5)
 |-- worker/               # Cloudflare Worker relay (VLESS + WS + TLS, /sub, /health)
-|-- scripts/              # fetch-core.mjs, sync-android.mjs
+|-- scripts/              # fetch-core.mjs, fetch-aether.mjs, sync-android.mjs
 |-- resources/            # icons/brand + default-nodes.json + downloaded bin/
 |-- docs/                 # contract, deploy guide, release notes
 `-- .github/workflows/    # CI
@@ -154,3 +163,5 @@ The Worker subscription endpoint (`GET /sub?token=...`) returns base64 text with
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).
+
+The bundled Aether engine is AGPL-3.0 from [CluvexStudio/Aether](https://github.com/CluvexStudio/Aether). Its license and third-party notices ship next to the binary (`resources/bin/aether-LICENSES/` on desktop, `assets/aether/LICENSES/` in the Android app).

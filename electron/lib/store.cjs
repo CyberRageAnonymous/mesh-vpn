@@ -10,6 +10,36 @@ const { normalizeBuiltinNode } = require("./nodes.cjs");
 const LOG_CAP = 200;
 const SETTINGS_KEYS = ["theme", "autoConnect", "smartRoute", "autoFailover", "killSwitch", "dns"];
 
+// Built-in free WARP node. Always first, never from a link or subscription.
+const BUILTIN_WARP_NODE = Object.freeze({
+  id: "aether-warp",
+  kind: "warp",
+  name: "Aether WARP",
+  address: "warp.cloudflare.com",
+  port: 443,
+  uuid: "",
+  path: "",
+  host: "",
+  sni: "",
+  fingerprint: "",
+  source: "builtin",
+  createdAt: 0,
+});
+
+function warpNode() {
+  return { ...BUILTIN_WARP_NODE };
+}
+
+function normalizeNode(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  // Only the canonical WARP entry is allowed. A saved node claiming to be
+  // WARP with another id is junk and gets dropped instead of duplicated.
+  if (raw.id === BUILTIN_WARP_NODE.id) return warpNode();
+  if (raw.kind === "warp") return null;
+  if (!raw.id || !raw.uuid) return null;
+  return { ...raw, kind: "vless" };
+}
+
 function platformName(value = process.platform) {
   if (value === "darwin") return "macos";
   if (value === "win32") return "windows";
@@ -27,9 +57,9 @@ function defaults() {
     version: "0.1.0",
     platform: platformName(),
     status: "disconnected",
-    nodes: [],
+    nodes: [warpNode()],
     health: {},
-    activeNodeId: null,
+    activeNodeId: BUILTIN_WARP_NODE.id,
     settings: {
       theme: "system",
       autoConnect: false,
@@ -127,7 +157,13 @@ class AppStore {
       }
       base.settings = settings;
       base.traffic = traffic;
-      base.nodes = Array.isArray(loaded.nodes) ? loaded.nodes.filter((n) => n && n.id && n.uuid) : [];
+      // Old saves have no kind: those are relays. WARP is always put back first.
+      const savedNodes = Array.isArray(loaded.nodes)
+        ? loaded.nodes
+            .map(normalizeNode)
+            .filter((n) => n && (n.uuid || n.kind === "warp") && n.id !== BUILTIN_WARP_NODE.id)
+        : [];
+      base.nodes = [warpNode(), ...savedNodes];
       base.subscriptions = Array.isArray(loaded.subscriptions)
         ? loaded.subscriptions.filter((s) => s && s.id && s.url)
         : [];
@@ -146,11 +182,12 @@ class AppStore {
           }
         }
       }
+      delete health[BUILTIN_WARP_NODE.id]; // WARP has no HTTP health check.
       base.health = health;
       const ids = new Set(base.nodes.map((n) => n.id));
       base.activeNodeId = typeof loaded.activeNodeId === "string" && ids.has(loaded.activeNodeId)
         ? loaded.activeNodeId
-        : (base.nodes[0]?.id ?? null);
+        : BUILTIN_WARP_NODE.id;
       base.logs = Array.isArray(loaded.logs)
         ? loaded.logs
             .filter((e) => e && typeof e.message === "string")
@@ -205,7 +242,7 @@ class AppStore {
         }
       }
       if (added > 0) {
-        this.state.activeNodeId = this.state.activeNodeId ?? this.state.nodes[0].id;
+        this.state.activeNodeId = this.state.activeNodeId ?? BUILTIN_WARP_NODE.id;
         this.addLog("info", `Loaded ${added} built-in relay${added === 1 ? "" : "s"}.`);
       }
       break;
@@ -260,4 +297,13 @@ class AppStore {
   }
 }
 
-module.exports = { AppStore, defaults, platformName, proxyOnlyMode, LOG_CAP };
+module.exports = {
+  AppStore,
+  defaults,
+  platformName,
+  proxyOnlyMode,
+  normalizeNode,
+  warpNode,
+  BUILTIN_WARP_NODE,
+  LOG_CAP,
+};

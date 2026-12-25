@@ -61,34 +61,60 @@ export function useMesh() {
     }
   }, []);
 
+  // State lands through one scheduler: hosts fire several updates per tick
+  // (connecting -> connected -> traffic), so I keep only the newest state
+  // and apply it once per animation frame. States that serialize the same
+  // as the last rendered one are dropped entirely — that is the churn.
+  const lastStateJson = useRef<string | null>(null);
+  const queuedState = useRef<MeshState | null>(null);
+  const stateFrame = useRef<number | null>(null);
+
+  const applyState = useCallback((next: MeshState) => {
+    queuedState.current = next;
+    if (stateFrame.current !== null) return;
+    stateFrame.current = window.requestAnimationFrame(() => {
+      stateFrame.current = null;
+      const latest = queuedState.current;
+      queuedState.current = null;
+      if (!latest) return;
+      const json = JSON.stringify(latest);
+      if (json === lastStateJson.current) return;
+      lastStateJson.current = json;
+      setState(latest);
+    });
+  }, []);
+
   // Host events: state pushes and optional host toasts.
   useEffect(() => {
     const off = bridge.onEvent((event) => {
       if (typeof event !== "object" || event === null) return;
       const e = event as { type?: string; state?: MeshState; message?: string; tone?: ToastTone };
       if (e.type === "state" && isMeshState(e.state)) {
-        setState(e.state);
+        applyState(e.state);
         setBootError(null);
       } else if (e.type === "toast" && typeof e.message === "string") {
         pushToast(e.message, e.tone ?? "info");
       }
     });
     return off;
-  }, [pushToast]);
+  }, [applyState, pushToast]);
 
   useEffect(() => {
     const timers = toastTimers.current;
     return () => {
       timers.forEach((t) => window.clearTimeout(t));
+      if (stateFrame.current !== null) window.cancelAnimationFrame(stateFrame.current);
     };
   }, []);
 
   const invoke = useCallback(
     async <T,>(method: string, params: Record<string, unknown> = {}): Promise<T | null> => {
+      // Functional updates keep overlapping RPCs from clobbering each other.
       setPending((prev) => ({ ...prev, [method]: true }));
       try {
         const result = await bridge.call<T>(method, params);
-        if (isMeshState(result)) setState(result);
+        // Replies ride the same scheduler, so one frame renders at most once.
+        if (isMeshState(result)) applyState(result);
         return result;
       } catch (err) {
         pushToast(err instanceof Error ? err.message : "Something went wrong.", "error");
@@ -101,15 +127,15 @@ export function useMesh() {
         });
       }
     },
-    [pushToast],
+    [applyState, pushToast],
   );
 
   const refresh = useCallback(async () => {
     setBootError(null);
     const result = await invoke<MeshState>("getState");
-    if (result) setState(result);
+    if (result) applyState(result);
     else setBootError("Could not load your Mesh state. Make sure the host app is running, then try again.");
-  }, [invoke]);
+  }, [applyState, invoke]);
 
   useEffect(() => {
     void refresh();

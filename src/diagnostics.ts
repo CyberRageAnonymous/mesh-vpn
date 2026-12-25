@@ -12,9 +12,18 @@ export function buildDiagnostics(state: MeshState): string {
   lines.push(`Engine:     ${state.engine.mode}${state.engine.ready ? "" : " (not ready)"}${state.engine.note ? ` — ${state.engine.note}` : ""}`);
   lines.push("");
 
+  // I keep WARP out of the relay count below. It has no health check to report.
+  const relays = state.nodes.filter((n) => n.kind !== "warp");
+  const warpNode = state.nodes.find((n) => n.kind === "warp") ?? null;
   const active = state.nodes.find((n) => n.id === state.traffic.activeNodeId) ?? state.nodes.find((n) => n.id === state.activeNodeId);
-  lines.push("Active relay:");
-  lines.push(active ? `  ${active.name} (${active.address}:${active.port} via ${active.path})` : "  none");
+  lines.push("Active node:");
+  lines.push(
+    active
+      ? active.kind === "warp"
+        ? `  ${active.name} (built in, free WARP)`
+        : `  ${active.name} (${active.address}:${active.port} via ${active.path})`
+      : "  none",
+  );
   if (state.traffic.colo) lines.push(`  Colo: ${state.traffic.colo}`);
   if (state.traffic.error) lines.push(`  Error: ${redactSecrets(state.traffic.error)}`);
   lines.push("");
@@ -33,13 +42,18 @@ export function buildDiagnostics(state: MeshState): string {
   lines.push(`  Total:   ${formatBytes(state.traffic.totalDown + state.traffic.totalUp)}`);
   lines.push("");
 
-  lines.push(`Relays (${state.nodes.length}):`);
-  for (const node of state.nodes) {
+  lines.push(`Relays (${relays.length}):`);
+  for (const node of relays) {
     const h = state.health[node.id];
     const health = h ? `${h.status}${h.latencyMs !== null ? ` · ${formatPing(h.latencyMs)}` : ""}${h.colo ? ` · ${h.colo}` : ""}` : "not tested";
     lines.push(`  ${node.name} — ${node.address}:${node.port} — ${health}`);
   }
   lines.push("");
+  if (warpNode) {
+    lines.push("Built-in (1):");
+    lines.push(`  ${warpNode.name} — built in`);
+    lines.push("");
+  }
 
   lines.push(`Subscriptions (${state.subscriptions.length}):`);
   for (const sub of state.subscriptions) {

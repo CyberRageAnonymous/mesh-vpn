@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   Shuffle,
   Sun,
+  Wind,
   type LucideIcon,
 } from "lucide-react";
 import type { DnsSetting, MeshState, Settings as SettingsType, ThemeSetting } from "../types";
@@ -197,7 +198,7 @@ export function SettingsScreen({
             Free and open source. No accounts, no ads, no tracking.
           </p>
           <p className="about-line" style={{ marginTop: 2, color: "var(--ink-3)", fontSize: 12.5 }}>
-            Mesh VPN routes your traffic through your own edge relays.
+            Routes through your own edge relays or free built-in Aether WARP.
           </p>
         </div>
         <button
@@ -213,6 +214,24 @@ export function SettingsScreen({
           <span className="setting-text">
             <span className="setting-name" style={{ display: "block" }}>Source &amp; releases</span>
             <span className="setting-desc" style={{ display: "block" }}>github.com/CyberRageAnonymous/mesh-vpn</span>
+          </span>
+          <ExternalLink className="setting-chevron" size={17} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="setting-row pressable"
+          style={{ borderTop: "1px solid var(--stroke-soft)" }}
+          onClick={() => void actions.openExternal("https://github.com/CluvexStudio/Aether")}
+          aria-label="Aether WARP engine on GitHub"
+        >
+          <span className="setting-icon tint-cyan" aria-hidden="true">
+            <Wind size={19} strokeWidth={2.1} />
+          </span>
+          <span className="setting-text">
+            <span className="setting-name" style={{ display: "block" }}>Aether WARP engine</span>
+            <span className="setting-desc" style={{ display: "block" }}>
+              Free WARP built in. Powered by CluvexStudio/Aether (AGPL-3.0).
+            </span>
           </span>
           <ExternalLink className="setting-chevron" size={17} aria-hidden="true" />
         </button>

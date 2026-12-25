@@ -1,15 +1,25 @@
-// sing-box 1.14.11 process manager. Owns one core process at a time and
-// reads traffic totals from its Clash API.
+// sing-box 1.14.11 + Aether WARP process manager. Owns one tunnel at a time
+// and reads traffic totals from sing-box's Clash API.
 
 const { spawn, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { redact, tail } = require("./redact.cjs");
 const { proxyOnlyMode } = require("./store.cjs");
+const {
+  aetherDataDir,
+  masqueConfigPath,
+  buildAetherArgs,
+  findAetherBinary,
+  parseColo,
+  aetherLogTail,
+} = require("./aether.cjs");
 
 const READY_TIMEOUT_MS = 8000;
+const WARP_READY_TIMEOUT_MS = 60000;
 const POLL_INTERVAL_MS = 1000;
 const STOP_TIMEOUT_MS = 3000;
 const USER_AGENT = "MeshVPN/0.1.0";
@@ -29,9 +39,54 @@ function findBinary() {
   throw new Error("sing-box core is missing. Run npm run fetch:core first.");
 }
 
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function tcpReady(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(400);
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+    socket.once("timeout", () => finish(false));
+  });
+}
+
+async function stopChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+  } else {
+    try { child.kill("SIGTERM"); } catch { /* already dead */ }
+  }
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, STOP_TIMEOUT_MS))]);
+  if (child.exitCode === null && child.signalCode === null) {
+    try { child.kill("SIGKILL"); } catch { /* already dead */ }
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1000))]);
+  }
+}
+
 // 1.14 removed the legacy DNS server format and requires a domain resolver.
-// The proxy outbound resolves the relay hostname through local DNS so it
-// never tries to reach its own edge through itself.
+// VLESS resolves its relay through local DNS so it never tries to reach its
+// own edge through itself. WARP instead points the proxy outbound at Aether's
+// local SOCKS5 listener.
 function buildConfig(node, settings = {}, options = {}) {
   const proxyOnly = options.proxyOnly ?? proxyOnlyMode();
   const proxyPort = Number(options.proxyPort ?? process.env.MESH_PROXY_PORT ?? 7890);
@@ -39,32 +94,43 @@ function buildConfig(node, settings = {}, options = {}) {
   const clashSecret = options.clashSecret || process.env.MESH_CLASH_SECRET || crypto.randomBytes(16).toString("hex");
   const plainWs = process.env.MESH_WS_SCHEME === "ws" || process.env.MESH_TLS === "0";
   const dohServer = settings.dns === "google" ? "8.8.8.8" : "1.1.1.1";
-  const host = node.host || node.address;
-  const sni = node.sni || host;
-  const address = String(node.address).replace(/^\[|\]$/g, "");
-  const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(address) || address.includes(":");
+  const warp = node.kind === "warp";
 
-  const outbound = {
-    type: "vless",
-    tag: "proxy",
-    server: address,
-    server_port: Number(node.port) || 443,
-    uuid: node.uuid,
-    domain_resolver: "local",
-    tls: plainWs
-      ? { enabled: false }
-      : {
-          enabled: true,
-          server_name: sni,
-          utls: { enabled: true, fingerprint: node.fingerprint || "chrome" },
-          alpn: ["http/1.1"],
-        },
-    transport: {
-      type: "ws",
-      path: node.path || "/mesh",
-      headers: { Host: host },
-    },
-  };
+  let outbound;
+  if (warp) {
+    outbound = {
+      type: "socks",
+      tag: "proxy",
+      server: "127.0.0.1",
+      server_port: Number(options.aetherPort) || 1080,
+      version: "5",
+    };
+  } else {
+    const host = node.host || node.address;
+    const sni = node.sni || host;
+    const address = String(node.address).replace(/^\[|\]$/g, "");
+    outbound = {
+      type: "vless",
+      tag: "proxy",
+      server: address,
+      server_port: Number(node.port) || 443,
+      uuid: node.uuid,
+      domain_resolver: "local",
+      tls: plainWs
+        ? { enabled: false }
+        : {
+            enabled: true,
+            server_name: sni,
+            utls: { enabled: true, fingerprint: node.fingerprint || "chrome" },
+            alpn: ["http/1.1"],
+          },
+      transport: {
+        type: "ws",
+        path: node.path || "/mesh",
+        headers: { Host: host },
+      },
+    };
+  }
 
   const inbounds = proxyOnly
     ? [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: proxyPort }]
@@ -141,12 +207,20 @@ class Engine {
     this.emitLog = options.emitLog || (() => {});
     this.onTraffic = options.onTraffic || (() => {});
     this.onUnexpectedExit = options.onUnexpectedExit || (() => {});
+    this.onColo = options.onColo || (() => {});
     this.child = null;
+    this.aetherChild = null;
     this.runId = 0;
     this.stopping = false;
     this.ready = false;
+    this.warp = false;
+    this.colo = null;
     this.logBuffer = "";
     this.logLinesSent = 0;
+    this.aetherLogBuffer = "";
+    this.aetherLineBuffer = "";
+    this.aetherLogLinesSent = 0;
+    this.exitReportedRunId = 0;
     this.pollTimer = null;
     this.lastTotals = null;
     this.lastPollAt = 0;
@@ -161,8 +235,11 @@ class Engine {
   async start(options) {
     const { node, settings, proxyOnly } = options;
     await this.stop();
+    const warp = node.kind === "warp";
     const binary = findBinary();
-    const config = buildConfig(node, settings, { proxyOnly });
+    const aetherBinary = warp ? findAetherBinary() : null;
+    const aetherPort = warp ? await pickFreePort() : null;
+    const config = buildConfig(node, settings, { proxyOnly, aetherPort });
     const check = checkConfig(config, { binary });
     if (!check.ok) {
       throw new Error(`Engine config rejected: ${check.output || `exit ${check.status}`}`);
@@ -174,11 +251,45 @@ class Engine {
 
     const runId = ++this.runId;
     this.stopping = false;
+    this.ready = false;
+    this.warp = warp;
+    this.colo = null;
     this.logBuffer = "";
     this.logLinesSent = 0;
+    this.aetherLogBuffer = "";
+    this.aetherLineBuffer = "";
+    this.aetherLogLinesSent = 0;
     this.lastTotals = null;
     this.lastPollAt = 0;
     this.apiFailures = 0;
+
+    // Spawn Aether first, then sing-box right away so their boots overlap.
+    let aetherExitPromise = null;
+    let aetherExited = false;
+    let aetherExitInfo = null;
+    let aetherSpawnError = null;
+    if (warp) {
+      const aetherDir = aetherDataDir(this.dataDir);
+      fs.mkdirSync(aetherDir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(aetherDir, 0o700); } catch { /* Windows ignores this */ }
+      const masqueConfig = masqueConfigPath(this.dataDir);
+      const aether = spawn(
+        aetherBinary,
+        buildAetherArgs({ port: aetherPort, configPath: masqueConfig }),
+        { cwd: aetherDir, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+      );
+      this.aetherChild = aether;
+      aether.on("error", (err) => {
+        aetherSpawnError = err;
+        this.captureAetherOutput(`aether failed to launch: ${err.message}\n`);
+      });
+      aether.stdout?.on("data", (chunk) => this.captureAetherOutput(chunk.toString("utf8")));
+      aether.stderr?.on("data", (chunk) => this.captureAetherOutput(chunk.toString("utf8")));
+      aetherExitPromise = new Promise((resolve) => {
+        aether.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      aetherExitPromise.then((result) => { aetherExited = true; aetherExitInfo = result; });
+    }
 
     const child = spawn(binary, ["run", "-c", configPath], {
       stdio: ["ignore", "pipe", "pipe"],
@@ -204,29 +315,42 @@ class Engine {
 
     const apiUrl = (endpoint) => `http://127.0.0.1:${config.experimental.clash_api.external_controller.split(":")[1]}${endpoint}`;
     const headers = { Authorization: `Bearer ${config.experimental.clash_api.secret}`, "User-Agent": USER_AGENT };
-    const deadline = Date.now() + READY_TIMEOUT_MS;
-    let ready = false;
+    const deadline = Date.now() + (warp ? WARP_READY_TIMEOUT_MS : READY_TIMEOUT_MS);
+    let coreReady = false;
+    let socksReady = !warp;
 
-    while (Date.now() < deadline && !exited && !spawnError) {
-      try {
-        const res = await fetch(apiUrl("/version"), {
-          headers,
-          signal: AbortSignal.timeout(600),
-          cache: "no-store",
-        });
-        if (res.ok) {
-          ready = true;
-          break;
+    while (Date.now() < deadline && !exited && !aetherExited && !spawnError && !aetherSpawnError) {
+      if (!coreReady) {
+        try {
+          const res = await fetch(apiUrl("/version"), {
+            headers,
+            signal: AbortSignal.timeout(600),
+            cache: "no-store",
+          });
+          if (res.ok) coreReady = true;
+        } catch {
+          // Core is still booting.
         }
-      } catch {
-        // Core is still booting.
       }
+      if (warp && !socksReady) socksReady = await tcpReady(aetherPort);
+      if (coreReady && socksReady) break;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
 
-    if (!ready) {
+    if (!coreReady || !socksReady) {
+      // Grab the tail before stop() wipes the buffers, otherwise the error
+      // loses every clue about why the engine refused to come up.
+      const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 350);
       await this.stop();
-      const detail = tail(this.logBuffer, 350);
+      if (aetherExited || aetherSpawnError) {
+        const code = aetherExitInfo
+          ? (aetherExitInfo.code === null ? aetherExitInfo.signal : `exit ${aetherExitInfo.code}`)
+          : (aetherSpawnError?.message || "did not start");
+        throw new Error(redact(`Aether WARP stopped before the tunnel was ready (${code}).${detail ? ` ${detail}` : ""}`));
+      }
+      if (warp && coreReady && !socksReady) {
+        throw new Error(redact(`Aether WARP did not start in time.${detail ? ` ${detail}` : ""}`));
+      }
       const isTun = !(proxyOnly ?? proxyOnlyMode());
       const permissionError = /permission|operation not permitted|access is denied|administrator|tun\b|eperm/i.test(detail);
       if (isTun && (permissionError || exited)) {
@@ -245,6 +369,10 @@ class Engine {
     this.pollTimer = setInterval(() => this.pollTraffic(apiUrl, headers), POLL_INTERVAL_MS);
     this.pollTimer.unref?.();
     this.watchExit(exitPromise, runId);
+    if (warp) {
+      this.watchAetherExit(aetherExitPromise, runId);
+      if (this.colo) this.onColo(this.colo);
+    }
     return this.meta;
   }
 
@@ -255,7 +383,28 @@ class Engine {
       if (!line || this.logLinesSent >= 8) continue;
       if (/(error|fatal|warn|permission|denied|failed)/i.test(line)) {
         this.logLinesSent += 1;
-        this.emitLog(/(fatal|error|denied|permission)/i.test(line) ? "error" : "warn", redact(line));
+        this.emitLog(/(fatal|error|denied|permission)/i.test(line) ? "error" : "warn", tail(line, 350));
+      }
+    }
+  }
+
+  captureAetherOutput(text) {
+    const combined = this.aetherLineBuffer + text;
+    const parts = combined.split(/\r?\n/);
+    this.aetherLineBuffer = parts.pop() || "";
+    for (const rawLine of parts) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      this.aetherLogBuffer = aetherLogTail(`${this.aetherLogBuffer}\n${line}`, 4000);
+      const colo = parseColo(line);
+      if (colo && !this.stopping && colo !== this.colo) {
+        this.colo = colo;
+        this.onColo(colo);
+      }
+      if (this.aetherLogLinesSent >= 8) continue;
+      if (/(error|fatal|warn|permission|denied|failed)/i.test(line)) {
+        this.aetherLogLinesSent += 1;
+        this.emitLog(/(fatal|error|denied|permission)/i.test(line) ? "error" : "warn", aetherLogTail(line, 350));
       }
     }
   }
@@ -294,54 +443,63 @@ class Engine {
       this.apiFailures += 1;
       if (this.apiFailures >= 4) {
         this.ready = false;
-        this.onUnexpectedExit({ message: "Engine stopped responding.", tail: tail(this.logBuffer, 300) });
+        const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 300);
+        void this._unexpectedExit(this.runId, `Engine stopped responding.${detail ? ` ${detail}` : ""}`, detail);
       }
     }
   }
 
-  async watchExit(exitPromise, runId) {
-    const result = await exitPromise;
-    if (this.stopping || this.runId !== runId) return;
+  // One drop event per run, whether sing-box or Aether dies first.
+  async _unexpectedExit(runId, message, detail) {
+    if (this.stopping || this.runId !== runId || this.exitReportedRunId === runId) return;
+    this.exitReportedRunId = runId;
     this.ready = false;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    const detail = tail(this.logBuffer, 350);
+    try { await this.stop(); } catch { /* best effort */ }
+    this.onUnexpectedExit({ message, tail: detail });
+  }
+
+  async watchExit(exitPromise, runId) {
+    const result = await exitPromise;
+    if (this.stopping || this.runId !== runId || this.exitReportedRunId === runId) return;
+    const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 350);
     const code = result.code === null ? result.signal : `exit ${result.code}`;
-    this.onUnexpectedExit({
-      message: `Engine stopped unexpectedly (${code}).${detail ? ` ${detail}` : ""}`,
-      tail: detail,
-    });
+    await this._unexpectedExit(runId, `Engine stopped unexpectedly (${code}).${detail ? ` ${detail}` : ""}`, detail);
+  }
+
+  async watchAetherExit(exitPromise, runId) {
+    const result = await exitPromise;
+    if (this.stopping || this.runId !== runId || this.exitReportedRunId === runId) return;
+    const detail = aetherLogTail(this.aetherLogBuffer, 350);
+    const code = result.code === null ? result.signal : `exit ${result.code}`;
+    await this._unexpectedExit(runId, `Aether WARP stopped unexpectedly (${code}).${detail ? ` ${detail}` : ""}`, detail);
   }
 
   async stop() {
     const child = this.child;
-    if (!child) return;
+    const aetherChild = this.aetherChild;
     this.stopping = true;
     this.ready = false;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    const exited = new Promise((resolve) => {
-      if (child.exitCode !== null || child.signalCode !== null) return resolve();
-      child.once("exit", () => resolve());
-    });
-    if (process.platform === "win32") {
-      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
-    } else {
-      try { child.kill("SIGTERM"); } catch { /* already dead */ }
-    }
-    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, STOP_TIMEOUT_MS))]);
-    if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill("SIGKILL"); } catch { /* already dead */ }
-      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    if (child || aetherChild) {
+      await Promise.all([stopChild(child), stopChild(aetherChild)]);
     }
     this.child = null;
+    this.aetherChild = null;
     this.stopping = false;
     this.lastTotals = null;
     this.logBuffer = "";
+    this.aetherLogBuffer = "";
+    this.aetherLineBuffer = "";
+    this.colo = null;
+    // Only the generated sing-box config is removed; warp-masque.toml and
+    // warp-masque-lastconn.toml stay so Aether reuses its WARP identity.
     if (this.configPath) {
       fs.rmSync(this.configPath, { force: true });
       this.configPath = null;
@@ -356,6 +514,15 @@ module.exports = {
   checkConfig,
   findBinary,
   binName,
+  pickFreePort,
+  tcpReady,
   READY_TIMEOUT_MS,
+  WARP_READY_TIMEOUT_MS,
   POLL_INTERVAL_MS,
+  findAetherBinary,
+  buildAetherArgs,
+  parseColo,
+  aetherDataDir,
+  masqueConfigPath,
+  aetherLogTail,
 };

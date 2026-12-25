@@ -94,6 +94,7 @@ fun parseVlessLink(
 
     return MeshNode(
         id = stableNodeId("$uuid@$address:$port$path", source, subscriptionId),
+        kind = "vless",
         name = name,
         address = address,
         port = port,
@@ -142,6 +143,7 @@ fun manualToNode(input: JSONObject?): MeshNode {
 
     return MeshNode(
         id = stableNodeId("$uuid@$address:$port$path", "manual", null),
+        kind = "vless",
         name = name,
         address = address,
         port = port,

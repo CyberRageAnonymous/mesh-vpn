@@ -12,6 +12,7 @@ class MeshException(message: String) : Exception(message)
 
 data class MeshNode(
     val id: String,
+    val kind: String = "vless",
     val name: String,
     val address: String,
     val port: Int,
@@ -27,6 +28,7 @@ data class MeshNode(
     fun toJson(): JSONObject {
         val out = JSONObject()
         out.put("id", id)
+        out.put("kind", kind)
         out.put("name", name)
         out.put("address", address)
         out.put("port", port)
@@ -41,6 +43,26 @@ data class MeshNode(
         return out
     }
 }
+
+// The built-in free WARP entry. I always keep this first and never let it
+// come from a link, a subscription or the manual form.
+const val WARP_NODE_ID = "aether-warp"
+
+fun builtinWarpNode(): MeshNode = MeshNode(
+    id = WARP_NODE_ID,
+    kind = "warp",
+    name = "Aether WARP",
+    address = "warp.cloudflare.com",
+    port = 443,
+    uuid = "",
+    path = "",
+    host = "",
+    sni = "",
+    fingerprint = "",
+    source = "builtin",
+    subscriptionId = null,
+    createdAt = 0L,
+)
 
 data class NodeHealth(
     val nodeId: String,

@@ -22,6 +22,8 @@ import libv2ray.CoreController
 import libv2ray.Libv2ray
 import org.json.JSONObject
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -35,6 +37,8 @@ object EngineBus {
         fun onEngineFailed(nodeId: String, message: String)
         fun onEngineStopped(nodeId: String?)
         fun onEngineDropped(nodeId: String, message: String)
+        fun onEngineColo(nodeId: String, colo: String) {
+        }
     }
 
     @Volatile
@@ -67,6 +71,13 @@ object EngineBus {
         } catch (_: Throwable) {
         }
     }
+
+    fun colo(nodeId: String, colo: String) {
+        try {
+            listener?.onEngineColo(nodeId, colo)
+        } catch (_: Throwable) {
+        }
+    }
 }
 
 // Foreground VpnService that owns the TUN interface, hev-socks5-tunnel and
@@ -81,6 +92,7 @@ class MeshVpnService : VpnService() {
         const val EXTRA_DNS = "dns"
         const val CHANNEL_ID = "mesh_vpn"
         const val NOTIF_ID = 1001
+        private val AETHER_COLO_RE = Regex("""\bvia\s+([A-Z]{3})\b""")
 
         // I keep these readable so the controller can poll traffic and health
         // without binding to the service instance.
@@ -121,6 +133,7 @@ class MeshVpnService : VpnService() {
 
     private var tun: ParcelFileDescriptor? = null
     private var core: CoreController? = null
+    @Volatile
     private var runningNodeId: String? = null
     private var hevStarted = false
     private var foregroundStarted = false
@@ -128,6 +141,29 @@ class MeshVpnService : VpnService() {
 
     @Volatile
     private var shuttingDown = false
+
+    // Aether (WARP) child process. I only touch this on the engine thread,
+    // apart from the identity check in the reader thread below.
+    @Volatile
+    private var aetherProcess: Process? = null
+    private var aetherReader: Thread? = null
+
+    @Volatile
+    private var aetherNodeId: String? = null
+
+    @Volatile
+    private var aetherStopping = false
+
+    @Volatile
+    private var aetherListening = false
+
+    @Volatile
+    private var aetherDropSent = false
+
+    @Volatile
+    private var lastAetherColo: String? = null
+    private val aetherLogLock = Any()
+    private val aetherLines = mutableListOf<String>()
 
     private val initLock = Any()
     private var coreEnvReady = false
@@ -193,6 +229,7 @@ class MeshVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        aetherStopping = true
         try {
             val done = CompletableFuture<Unit>()
             executor.execute {
@@ -278,16 +315,41 @@ class MeshVpnService : VpnService() {
         shuttingDown = false
         stoppedNotified = false
         stopEngineInternal(closeTun = true)
+        aetherStopping = false
+        aetherListening = false
+        aetherDropSent = false
+        lastAetherColo = null
         runningNodeId = node.id
 
         val engineDir = File(filesDir, "engine").apply { mkdirs() }
         val hevFile = File(engineDir, "hev-socks5-tunnel.yaml")
         val xrayFile = File(engineDir, "xray.json")
 
+        // I spawn Aether first so its scan overlaps with the core setup below.
+        var aetherPort: Int? = null
+        if (node.kind == "warp") {
+            val binary = File(applicationInfo.nativeLibraryDir, "libaether.so")
+            if (!binary.exists()) {
+                failStart(node.id, "Aether WARP engine is missing in this build. Reinstall Mesh VPN or use a relay.")
+                return
+            }
+            try {
+                aetherPort = spawnAether(node, binary)
+            } catch (err: Throwable) {
+                failStart(node.id, "Could not start Aether WARP: ${redact(err.message ?: "unknown error")}")
+                return
+            }
+        }
+
         try {
             ensureCoreEnv()
-            val socksPort = findFreeLoopbackPort()
-            val xrayJson = buildXrayConfig(node, socksPort, dnsSetting)
+            var socksPort = findFreeLoopbackPort()
+            var tries = 0
+            while (aetherPort != null && socksPort == aetherPort && tries < 10) {
+                socksPort = findFreeLoopbackPort()
+                tries += 1
+            }
+            val xrayJson = buildXrayConfig(node, socksPort, dnsSetting, upstreamSocksPort = aetherPort)
             val hevYaml = buildHevConfig(socksPort)
             xrayFile.writeText(xrayJson)
             hevFile.writeText(hevYaml)
@@ -335,6 +397,16 @@ class MeshVpnService : VpnService() {
         core = xray
         activeCore = xray
 
+        if (node.kind == "warp") {
+            val proc = aetherProcess
+            val port = aetherPort
+            if (proc == null || port == null || !waitForAetherListening(proc, port)) {
+                failStart(node.id, aetherStartFailure(proc))
+                return
+            }
+            aetherListening = true
+        }
+
         val hevOk = try {
             TProxyService.TProxyStartService(hevFile.absolutePath, pfd.fd)
         } catch (err: Throwable) {
@@ -375,6 +447,13 @@ class MeshVpnService : VpnService() {
             failStart(node.id, "Could not start the VPN tunnel.")
             return
         }
+        if (node.kind == "warp") {
+            val proc = aetherProcess
+            if (proc == null || !proc.isAlive || aetherStopping || !aetherListening) {
+                failStart(node.id, aetherStartFailure(proc))
+                return
+            }
+        }
         engineAlive = true
         activeNodeId = node.id
         updateNotification(getString(R.string.notif_text_connected))
@@ -387,9 +466,15 @@ class MeshVpnService : VpnService() {
             if (version.isNotEmpty()) Log.d("MeshCore", version)
         }
         EngineBus.started(node.id)
+        // Aether may have logged its colo before the controller was ready.
+        if (node.kind == "warp") {
+            val colo = lastAetherColo
+            if (!colo.isNullOrEmpty()) EngineBus.colo(node.id, colo)
+        }
     }
 
     private fun failStart(nodeId: String, message: String) {
+        aetherStopping = true
         stopEngineInternal(closeTun = true)
         runningNodeId = null
         EngineBus.failed(nodeId, message)
@@ -411,6 +496,7 @@ class MeshVpnService : VpnService() {
     }
 
     private fun stopCoreAndHev() {
+        aetherStopping = true
         if (hevStarted) {
             try {
                 TProxyService.TProxyStopService()
@@ -431,6 +517,175 @@ class MeshVpnService : VpnService() {
         }
         engineAlive = false
         activeNodeId = null
+        stopAether()
+    }
+
+    // ---- aether warp --------------------------------------------------------
+
+    private fun spawnAether(node: MeshNode, binary: File): Int {
+        val aetherDir = File(filesDir, "aether").apply { mkdirs() }
+        val port = findFreeLoopbackPort()
+        aetherStopping = false
+        aetherListening = false
+        aetherDropSent = false
+        lastAetherColo = null
+        synchronized(aetherLogLock) { aetherLines.clear() }
+        val config = File(aetherDir, "warp-masque.toml")
+        val proc = ProcessBuilder(
+            binary.absolutePath,
+            "--masque",
+            "--turbo",
+            "-4",
+            "--quick-reconnect",
+            "--bind",
+            "127.0.0.1:$port",
+            "--masque-config",
+            config.absolutePath,
+            "--log-level",
+            "info",
+        ).directory(aetherDir).redirectErrorStream(true).start()
+        aetherProcess = proc
+        aetherNodeId = node.id
+        val reader = Thread(Runnable { readAetherOutput(proc, node.id) }, "mesh-aether").apply { isDaemon = true }
+        aetherReader = reader
+        reader.start()
+        return port
+    }
+
+    private fun readAetherOutput(proc: Process, nodeId: String) {
+        try {
+            val reader = proc.inputStream.bufferedReader(Charsets.UTF_8)
+            while (true) {
+                val line = reader.readLine() ?: break
+                rememberAetherLine(line)
+                val colo = AETHER_COLO_RE.find(line)?.groupValues?.get(1)
+                if (!colo.isNullOrEmpty() && colo != lastAetherColo) {
+                    lastAetherColo = colo
+                    EngineBus.colo(nodeId, colo)
+                }
+            }
+        } catch (_: Throwable) {
+            // The stream closes when I stop the process; waitFor below is the real end.
+        }
+        val exitCode = try {
+            proc.waitFor()
+        } catch (_: Throwable) {
+            -1
+        }
+        if (aetherStopping || shuttingDown) return
+        if (aetherProcess !== proc || aetherNodeId != nodeId || runningNodeId != nodeId) return
+        if (!aetherListening || !engineAlive || aetherDropSent) return
+        aetherDropSent = true
+        EngineBus.dropped(nodeId, "Aether WARP stopped unexpectedly (exit $exitCode).")
+    }
+
+    private fun rememberAetherLine(line: String) {
+        val clean = redact(line.trim()).take(500)
+        if (clean.isEmpty()) return
+        synchronized(aetherLogLock) {
+            while (aetherLines.size >= 100) aetherLines.removeAt(0)
+            aetherLines.add(clean)
+        }
+    }
+
+    private fun aetherTail(): String {
+        val joined = synchronized(aetherLogLock) {
+            aetherLines.takeLast(5).joinToString(" ")
+        }
+        return redactTail(joined, 600)
+    }
+
+    private fun aetherStartFailure(proc: Process?): String {
+        val tail = aetherTail()
+        val base = if (proc != null && !proc.isAlive) {
+            val code = try {
+                proc.exitValue()
+            } catch (_: Throwable) {
+                -1
+            }
+            "Aether WARP stopped unexpectedly (exit $code)."
+        } else {
+            "Aether WARP did not start in time."
+        }
+        return if (tail.isEmpty()) base else "$base $tail"
+    }
+
+    private fun waitForAetherListening(proc: Process, port: Int): Boolean {
+        val deadline = System.currentTimeMillis() + 60_000L
+        while (System.currentTimeMillis() < deadline) {
+            if (aetherStopping || shuttingDown) return false
+            if (!proc.isAlive) return false
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress("127.0.0.1", port), 200)
+                }
+                return true
+            } catch (_: Throwable) {
+                // Not listening yet. A first run can scan for a while.
+            }
+            if (!proc.isAlive) return false
+            try {
+                Thread.sleep(200)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return false
+    }
+
+    private fun stopAether() {
+        aetherStopping = true
+        val proc = aetherProcess
+        val reader = aetherReader
+        aetherProcess = null
+        aetherNodeId = null
+        aetherListening = false
+        if (proc != null) {
+            try {
+                proc.destroy()
+            } catch (_: Throwable) {
+            }
+            var exited = false
+            try {
+                exited = proc.waitFor(1500, TimeUnit.MILLISECONDS)
+            } catch (_: Throwable) {
+                exited = !proc.isAlive
+            }
+            if (!exited && proc.isAlive) {
+                try {
+                    proc.destroyForcibly()
+                } catch (_: Throwable) {
+                }
+                try {
+                    proc.waitFor(500, TimeUnit.MILLISECONDS)
+                } catch (_: Throwable) {
+                }
+            }
+            try {
+                proc.inputStream.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                proc.errorStream.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                proc.outputStream.close()
+            } catch (_: Throwable) {
+            }
+        }
+        // I never join the reader from itself, and I keep the identity files.
+        if (reader != null && reader !== Thread.currentThread()) {
+            try {
+                reader.join(500)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        if (aetherReader === reader) {
+            aetherReader = null
+        }
     }
 
     private fun finishService(stoppedId: String?) {
@@ -541,16 +796,19 @@ class MeshVpnService : VpnService() {
         val id = obj.optString("id", "")
         val address = obj.optString("address", "")
         if (id.isEmpty() || address.isEmpty()) throw IllegalArgumentException("bad node")
+        val kind = if (obj.optString("kind", "vless").trim().lowercase() == "warp") "warp" else "vless"
+        val warp = kind == "warp"
         return MeshNode(
             id = id,
+            kind = kind,
             name = obj.optString("name", address),
             address = address,
             port = obj.optInt("port", 443),
             uuid = obj.optString("uuid", ""),
-            path = obj.optString("path", "/mesh"),
-            host = obj.optString("host", address),
-            sni = obj.optString("sni", address),
-            fingerprint = obj.optString("fingerprint", "chrome"),
+            path = if (warp) obj.optString("path", "") else obj.optString("path", "/mesh"),
+            host = if (warp) obj.optString("host", "") else obj.optString("host", address),
+            sni = if (warp) obj.optString("sni", "") else obj.optString("sni", address),
+            fingerprint = if (warp) obj.optString("fingerprint", "") else obj.optString("fingerprint", "chrome"),
             source = obj.optString("source", "manual"),
             subscriptionId = if (obj.has("subscriptionId") && !obj.isNull("subscriptionId")) obj.optString("subscriptionId") else null,
             createdAt = obj.optLong("createdAt", 0L),

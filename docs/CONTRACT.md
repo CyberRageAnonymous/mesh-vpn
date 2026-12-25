@@ -62,16 +62,19 @@ type ConnectionStatus = "disconnected" | "connecting" | "connected" | "disconnec
 type ThemeSetting = "system" | "dark" | "light";
 type DnsSetting = "cloudflare" | "google";
 
+type EngineKind = "vless" | "warp";
+
 interface MeshNode {
   id: string;                 // stable; subscription id + uuid/host/path hash is fine
-  name: string;               // "Frankfurt Edge"
-  address: string;            // worker hostname, e.g. mesh.example.workers.dev
+  kind: EngineKind;           // "vless" relay or "warp" built-in Aether node
+  name: string;               // "Frankfurt Edge" or "Aether WARP"
+  address: string;            // worker hostname, or "warp.cloudflare.com"
   port: number;               // 443
-  uuid: string;
-  path: string;               // "/mesh"
+  uuid: string;               // empty for warp
+  path: string;               // "/mesh"; empty for warp
   host: string;               // Host header + default SNI, usually same as address
   sni: string;
-  fingerprint: string;        // "chrome"
+  fingerprint: string;        // "chrome"; empty for warp
   source: "builtin" | "subscription" | "manual";
   subscriptionId?: string;
   createdAt: number;
@@ -159,27 +162,75 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 - Subscription merge: replace previous nodes with the same `subscriptionId`, keep manual
   and builtin nodes. If the subscription fails, keep the old nodes and store `error`.
 
+## Built-in Aether WARP node
+
+- Every host always keeps one built-in node first in `nodes`:
+  `{ id: "aether-warp", kind: "warp", name: "Aether WARP", address: "warp.cloudflare.com",
+  port: 443, uuid: "", path: "", host: "", sni: "", fingerprint: "", source: "builtin",
+  createdAt: 0 }`. Old saved state without `kind` migrates to `"vless"`, and the WARP node
+  is added back if missing. `activeNodeId` defaults to it when there is no valid selection.
+- WARP cannot be removed (`removeNode` rejects it) and never comes from a link,
+  subscription or manual form. Health checks skip `kind: "warp"`; the `health` map is not
+  required to have an entry for it.
+- The Aether engine is the official `CluvexStudio/Aether` CLI pinned to `v2.5.0`, fetched
+  by `scripts/fetch-aether.mjs` into `resources/bin/aether[.exe]` for desktop and
+  `android/app/src/main/jniLibs/<abi>/libaether.so` for Android. It is free, needs no
+  account or config, and speaks MASQUE to Cloudflare WARP.
+- Hosts run Aether as a local SOCKS5-only upstream, then route the existing tunnel core
+  through it: desktop sing-box outbound `socks` -> `127.0.0.1:<aetherPort>`, Android
+  Xray-core outbound `socks` -> the same loopback port behind hev-socks5-tunnel. Keep
+  DNS interception, kill switch, stats and traffic accounting in the local core.
+- Aether invocation (non-interactive): `--masque --turbo -4 --quick-reconnect --bind
+  127.0.0.1:<aetherPort> --masque-config <dataDir>/aether/warp-masque.toml --log-level
+  info`. Keep `warp-masque.toml` and Aether's `warp-masque-lastconn.toml` between runs
+  so later connects reuse the identity + cached gateway instead of registering/scanning
+  again. Start Aether and the local core together to overlap boot time. Wait for the
+  Aether SOCKS port and the core Clash API/process to be ready before reporting connected
+  (up to 60s for a first scan). On stop kill Aether and keep the identity files.
+- If Aether exits or its SOCKS listener disappears while live, treat it as an engine drop
+  and follow the failover rules below. Parse `via <COLO>` from Aether's exit-location log
+  line and set `traffic.colo` while WARP is live when available.
+- A missing Aether binary is a normal connect error, never a crash.
+
 ## Relay behavior (both hosts)
 
-- Selecting a specific node sets `activeNodeId` and turns `settings.smartRoute` off.
+- Selecting a specific node (relay or WARP) sets `activeNodeId` and turns
+  `settings.smartRoute` off.
 - `connect`:
-  1. If no nodes, error "Add a relay first."
-  2. If `smartRoute` or no selection: test all relays, pick the fastest online node,
-     set `activeNodeId`; if none online, error "No live relays. Try testing again."
-  3. Transition `connecting` → spawn engine → `connected` when the engine is live.
-  4. Failure → `error`, log tail, keep selection.
+  1. If `nodeId` is given, use that node and turn Smart Route off.
+  2. If `smartRoute` is on or there is no valid selection: test the VLESS relays (never
+     WARP). If at least one relay is online, pick the fastest online relay. Otherwise
+     pick the built-in Aether WARP node, even if there are no relays at all. Only error
+     "No live relays. Try testing again." if no relay is online and WARP is absent.
+  3. Transition `connecting` -> start engine (VLESS or WARP) -> `connected` when live.
+  4. Failure -> `error`, log tail, keep selection.
 - `disconnect`: stop engine, preserve selection, status `disconnected`.
+- `testNodes`: probe only `kind: "vless"` nodes; WARP stays untouched. Logs count relays
+  only.
 - While connected, every ~30s re-test the live relay (and alternates when Smart Route is
-  on). If the live relay drops and `autoFailover` is on, connect to the next fastest online
-  relay. Log the switch.
+  on). Skip the HTTP probe while the live node is WARP; Aether's own reconnect and the
+  engine drop callback cover it. If the live relay drops and `autoFailover` is on,
+  connect to the next fastest online relay, or to WARP if no relay answers. If WARP drops
+  and `autoFailover` is on, test relays and switch to the fastest online relay; if none
+  answers, land in error. Failover still respects the 60s window / 3-drop limit. Log the
+  switch.
 - Health test: request `https://<address>:<port>/health?probe=1` with a 6s timeout.
   `latencyMs` is the rounded round-trip time, `colo` comes from JSON (`colo`). A node is
   online only on HTTP 200 with `ok: true`.
 - Engine:
   - Desktop uses `sing-box` (TUN inbound in normal mode, mixed proxy on 127.0.0.1:7890
     when `MESH_PROXY_ONLY=1`). Clash API on 127.0.0.1:9099 supplies traffic totals.
-  - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`.
-- Never log UUIDs, full subscription URLs, or tokens. Diagnostics redact them.
+    WARP mode adds the bundled Aether process and routes the `proxy` outbound through
+    its local SOCKS5 port (random free loopback port); `MESH_PROXY_ONLY=1` also works
+    with WARP.
+  - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`. WARP
+    runs `libaether.so` from `applicationInfo.nativeLibraryDir` and points the Xray
+    `proxy` outbound at its loopback SOCKS5 port. Config lives in
+    `<filesDir>/aether/warp-masque.toml`.
+  - `engine.note` is `"Aether WARP (free WARP)"` while connected through WARP (plus
+    `" · local proxy"` on desktop proxy-only), otherwise null or the existing proxy note.
+- Never log UUIDs, full subscription URLs, or tokens. Diagnostics redact them. Also
+  redact Aether log tails before they reach the log pane.
 
 ## Worker HTTP surface
 
@@ -201,8 +252,15 @@ Subscription is served from `/sub`; the WS endpoint path is `/mesh` by default.
 - Desktop dev: Vite on 5173, app window 440×900 (min 380×680), frameless with a small
   desktop-only window control cluster, background `#05070f`.
 - Worker dev: `wrangler dev` on 8787.
-- Desktop engine local ports: mixed proxy `127.0.0.1:7890`, Clash API `127.0.0.1:9099`.
-- Android local SOCKS port: random free loopback port, passed into the Xray config.
+- Desktop engine local ports: mixed proxy `127.0.0.1:7890`, Clash API `127.0.0.1:9099`,
+  Aether SOCKS5 `127.0.0.1:<random free port>`.
+- Android local SOCKS port: random free loopback port, passed into the Xray config;
+  Aether SOCKS5 gets its own random free loopback port.
+- Aether state lives in `<dataDir>/aether/` on desktop (`warp-masque.toml` +
+  `warp-masque-lastconn.toml`) and `<filesDir>/aether/` on Android. Never delete these on
+  disconnect.
+- Aether licenses ship beside the binary (`resources/bin/aether-LICENSES/` on desktop,
+  `assets/aether/LICENSES/` on Android).
 - UI entry: `dist/index.html` (Vite `base: "./"`), copied to
   `android/app/src/main/assets/www/` by `scripts/sync-android.mjs`.
 - Desktop bundles UI from `dist/`; resources live in `resources/`.
@@ -210,7 +268,7 @@ Subscription is served from `/sub`; the WS endpoint path is `/mesh` by default.
 ## Paths / ownership
 
 - `src/**`, `index.html`, `vite.config.ts`, `tsconfig.json` → UI teammate.
-- `electron/**`, `electron-builder.yml`, `scripts/fetch-core.mjs`, desktop tests → desktop teammate.
+- `electron/**`, `electron-builder.yml`, `scripts/fetch-core.mjs`, `scripts/fetch-aether.mjs`, desktop tests → desktop teammate.
 - `android/**`, `scripts/sync-android.mjs` → Android teammate.
 - `worker/**` → worker teammate.
 - `package.json`, `docs/CONTRACT.md`, `resources/brand/**`, README and release files → leader.

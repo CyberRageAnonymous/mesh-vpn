@@ -37,13 +37,34 @@ export function HomeScreen({
   const meta = connectionMeta(state.status);
   const smart = state.settings.smartRoute;
 
-  const liveNodeId = state.traffic.activeNodeId ?? state.activeNodeId;
+  const relays = state.nodes.filter((n) => n.kind !== "warp");
   const fastestId = fastestOnlineNodeId(state);
-  const displayNodeId = liveNodeId ?? fastestId ?? state.nodes[0]?.id ?? null;
+  // Connected shows the real carrier. Smart Route previews the fastest live
+  // relay; otherwise the selection stands (built-in WARP by default).
+  const displayNodeId =
+    state.traffic.activeNodeId ??
+    (smart ? fastestId ?? state.activeNodeId : state.activeNodeId) ??
+    fastestId ??
+    state.nodes[0]?.id ??
+    null;
   const displayNode = state.nodes.find((n) => n.id === displayNodeId) ?? null;
+  const displayIsWarp = displayNode?.kind === "warp";
   const pingNodeId = state.traffic.activeNodeId ?? (smart ? fastestId : state.activeNodeId) ?? displayNodeId;
+  const pingNode = pingNodeId ? state.nodes.find((n) => n.id === pingNodeId) ?? null : null;
   const ping = pingNodeId ? (state.health[pingNodeId]?.latencyMs ?? null) : null;
+  // WARP has no latency to show, so it gets a price tag instead of a dash.
+  const pingLabel = pingNode?.kind === "warp" ? "Free" : formatPing(ping);
   const colo = state.traffic.colo ?? (displayNode ? state.health[displayNode.id]?.colo : null) ?? null;
+
+  // Smart Route with no live relay means WARP is what it fell back to.
+  const sectionLabel = displayIsWarp
+    ? smart && !fastestId
+      ? "Smart route"
+      : "Built-in WARP"
+    : smart
+      ? "Smart route"
+      : "Selected relay";
+  const showAutoChip = sectionLabel === "Smart route";
 
   const orbDisabled = state.status === "disconnecting" || actions.isPending("disconnect");
   const handleOrbPress = () => {
@@ -54,14 +75,20 @@ export function HomeScreen({
     void actions.togglePower();
   };
 
-  const orbHelper = !hasNodes ? "Add a relay to get started" : meta.helper;
-  const orbRoute = hasNodes
-    ? displayNode
-      ? smart
-        ? `${displayNode.name} · via smart route`
-        : displayNode.name
-      : "No relay selected"
-    : "Paste a link or import a subscription";
+  const orbHelper = !hasNodes
+    ? "Add a relay to get started"
+    : relays.length === 0 && state.status === "disconnected"
+      ? "Tap to connect with free Aether WARP"
+      : meta.helper;
+  const orbRoute = !hasNodes
+    ? "Paste a link or import a subscription"
+    : !displayNode
+      ? "No relay selected"
+      : displayIsWarp
+        ? "Aether WARP · free, no setup"
+        : smart
+          ? `${displayNode.name} · via smart route`
+          : displayNode.name;
 
   return (
     <div className="page">
@@ -112,22 +139,28 @@ export function HomeScreen({
           className="glass sheen route-card rise"
           style={{ "--d": 2 } as CSSProperties}
           onClick={onGoMesh}
-          aria-label={`Relay: ${displayNode?.name ?? "Fastest live relay"}. Open the Mesh tab`}
+          aria-label={`${displayNode?.name ?? "Fastest live relay"}. Open the Mesh tab`}
         >
           <span className="route-main">
             <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <span className="section-label">{smart ? "Smart route" : "Selected relay"}</span>
-              {smart ? <span className="chip chip-auto">Auto</span> : null}
+              <span className="section-label">{sectionLabel}</span>
+              {showAutoChip ? <span className="chip chip-auto">Auto</span> : null}
             </span>
             <span className="route-name" style={{ display: "block" }}>
               {displayNode?.name ?? "Fastest live relay"}
             </span>
             <span className="route-sub" style={{ display: "block" }}>
-              VLESS · WebSocket · TLS{colo ? ` · ${colo}` : ""}
+              {displayIsWarp
+                ? `Free WARP · MASQUE · no setup${colo ? ` · ${colo}` : ""}`
+                : `VLESS · WebSocket · TLS${colo ? ` · ${colo}` : ""}`}
             </span>
           </span>
           <span className="route-side">
-            <span className="ping-badge tnum">{formatPing(ping)}</span>
+            {displayIsWarp ? (
+              <span className="chip chip-auto">Free</span>
+            ) : (
+              <span className="ping-badge tnum">{formatPing(ping)}</span>
+            )}
             <ChevronRight size={18} aria-hidden="true" />
           </span>
         </button>
@@ -172,7 +205,7 @@ export function HomeScreen({
           <span className="stat-label">
             <Gauge className="ic-ping" size={13} strokeWidth={2.4} aria-hidden="true" /> Ping
           </span>
-          <span className="stat-value tnum">{formatPing(ping)}</span>
+          <span className="stat-value tnum">{pingLabel}</span>
         </div>
       </section>
 

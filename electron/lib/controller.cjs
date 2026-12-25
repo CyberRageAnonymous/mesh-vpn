@@ -5,7 +5,7 @@ const { Engine } = require("./engine.cjs");
 const nodesLib = require("./nodes.cjs");
 const tester = require("./tester.cjs");
 const { redact } = require("./redact.cjs");
-const { proxyOnlyMode } = require("./store.cjs");
+const { proxyOnlyMode, BUILTIN_WARP_NODE } = require("./store.cjs");
 
 const BOOLEAN_SETTINGS = ["autoConnect", "smartRoute", "autoFailover", "killSwitch"];
 const THEMES = ["system", "dark", "light"];
@@ -60,6 +60,7 @@ class MeshController {
       },
       onTraffic: (traffic) => this._handleTraffic(traffic),
       onUnexpectedExit: (info) => this._handleEngineExit(info),
+      onColo: (colo) => this._handleColo(colo),
     };
     this.engine = options.engine || new Engine(engineOptions);
     if (options.engine) {
@@ -67,6 +68,7 @@ class MeshController {
       this.engine.emitLog = engineOptions.emitLog;
       this.engine.onTraffic = engineOptions.onTraffic;
       this.engine.onUnexpectedExit = engineOptions.onUnexpectedExit;
+      this.engine.onColo = engineOptions.onColo;
     }
 
     this._normalizeLoadedState();
@@ -92,7 +94,7 @@ class MeshController {
     state.engine = {
       mode: this.proxyOnly ? "proxy" : "tun",
       ready: false,
-      note: this.proxyOnly ? "Local proxy mode (MESH_PROXY_ONLY)" : null,
+      note: this._defaultEngineNote(),
     };
     for (const [id, health] of Object.entries(state.health)) {
       if (!health || health.status === "checking") {
@@ -157,6 +159,18 @@ class MeshController {
     return this.store.state.nodes.find((node) => node.id === nodeId) || null;
   }
 
+  _warpNode() {
+    return this.store.state.nodes.find((node) => node.kind === "warp") || null;
+  }
+
+  _relayNodes() {
+    return this.store.state.nodes.filter((node) => node.kind !== "warp");
+  }
+
+  _defaultEngineNote() {
+    return this.proxyOnly ? "Local proxy mode (MESH_PROXY_ONLY)" : null;
+  }
+
   _liveNodeId() {
     return this.store.state.traffic.activeNodeId;
   }
@@ -183,7 +197,7 @@ class MeshController {
 
   _fastestOnline(excludeId = null) {
     const state = this.store.state;
-    const candidates = state.nodes
+    const candidates = this._relayNodes()
       .filter((node) => node.id !== excludeId)
       .map((node) => ({ node, health: state.health[node.id] }))
       .filter((entry) => entry.health && entry.health.status === "online" && Number.isFinite(entry.health.latencyMs))
@@ -401,6 +415,9 @@ class MeshController {
     const nodeId = typeof params.nodeId === "string" ? params.nodeId : "";
     const node = this._findNode(nodeId);
     if (!node) throw new Error("Relay not found.");
+    if (node.kind === "warp" || node.id === BUILTIN_WARP_NODE.id) {
+      throw new Error("Aether WARP is built in and cannot be removed.");
+    }
     const state = this.store.state;
     const removingLive =
       this._liveNodeId() === nodeId ||
@@ -458,7 +475,7 @@ class MeshController {
 
   async _testAll() {
     if (this.testingPromise) return this.testingPromise;
-    const nodes = [...this.store.state.nodes];
+    const nodes = this._relayNodes();
     if (nodes.length === 0) return {};
     const state = this.store.state;
     for (const node of nodes) {
@@ -520,7 +537,7 @@ class MeshController {
   }
 
   async testNodes() {
-    const nodes = this.store.state.nodes;
+    const nodes = this._relayNodes();
     if (nodes.length === 0) return this.snapshot();
     await this._testAll();
     const online = countOnline(this.store.state.health, nodes);
@@ -559,8 +576,12 @@ class MeshController {
     } else {
       const current = state.settings.smartRoute ? null : this._findNode(state.activeNodeId);
       if (state.settings.smartRoute || !current) {
-        await this._testAll();
-        target = this._fastestOnline();
+        // No relays means WARP straight away, no probe spam.
+        if (this._relayNodes().length > 0) {
+          await this._testAll();
+          target = this._fastestOnline();
+        }
+        target = target || this._warpNode();
         if (!target) throw new Error("No live relays. Try testing again.");
         state.activeNodeId = target.id;
       } else {
@@ -616,6 +637,7 @@ class MeshController {
       state.traffic.error = message;
       state.traffic.colo = null;
       state.engine.ready = false;
+      state.engine.note = this._defaultEngineNote();
       this._log("error", `Could not connect to ${node.name}: ${message}`);
       this._commit();
       this._persistNow();
@@ -626,7 +648,9 @@ class MeshController {
     this.engineReady = true;
     state.engine.mode = mode;
     state.engine.ready = true;
-    state.engine.note = mode === "proxy" ? "Local proxy mode (MESH_PROXY_ONLY)" : null;
+    state.engine.note = node.kind === "warp"
+      ? `Aether WARP (free WARP)${mode === "proxy" ? " · local proxy" : ""}`
+      : this._defaultEngineNote();
     state.status = "connected";
     state.traffic.status = "connected";
     state.traffic.activeNodeId = node.id;
@@ -636,7 +660,11 @@ class MeshController {
     state.traffic.sessionUp = 0;
     state.traffic.sessionDown = 0;
     state.traffic.error = null;
-    state.traffic.colo = state.health[node.id]?.colo ?? null;
+    // Aether may have logged its exit location while I was still connecting;
+    // the engine keeps the latest one for cases like that.
+    state.traffic.colo = node.kind === "warp"
+      ? (typeof this.engine.colo === "string" ? this.engine.colo : null)
+      : (state.health[node.id]?.colo ?? null);
     if (options.resetFailover) this.failoverTimes = [];
     this._log("info", mode === "proxy" ? `Connected to ${node.name} in local proxy mode.` : `Connected to ${node.name}.`);
     this._commit();
@@ -679,6 +707,7 @@ class MeshController {
     state.traffic.error = null;
     state.traffic.colo = null;
     state.engine.ready = false;
+    state.engine.note = this._defaultEngineNote();
     this._log("info", "Disconnected.");
     this._persistNow();
     this._commit();
@@ -702,6 +731,16 @@ class MeshController {
     this._commit();
   }
 
+  _handleColo(colo) {
+    if (!/^[A-Z]{3}$/.test(String(colo || ""))) return;
+    const state = this.store.state;
+    if (state.status !== "connected" || !this.engineReady) return;
+    const live = this._findNode(state.traffic.activeNodeId);
+    if (!live || live.kind !== "warp") return;
+    state.traffic.colo = colo;
+    this._commit();
+  }
+
   _handleEngineExit(info = {}) {
     const state = this.store.state;
     if (state.status !== "connected" && state.status !== "connecting") {
@@ -720,7 +759,8 @@ class MeshController {
     const rawMessage = String(info?.message || "Tunnel stopped unexpectedly.");
     const message = redact(rawMessage);
 
-    if (failedId) {
+    const isWarp = failedNode?.kind === "warp";
+    if (failedId && !isWarp) {
       state.health[failedId] = {
         ...(state.health[failedId] || { nodeId: failedId }),
         nodeId: failedId,
@@ -734,7 +774,7 @@ class MeshController {
     state.traffic.colo = null;
     state.traffic.upBps = 0;
     state.traffic.downBps = 0;
-    this._log("warn", `Relay dropped: ${message}`);
+    this._log("warn", `${isWarp ? "Aether WARP" : "Relay"} dropped: ${message}`);
 
     const now = this.now();
     this.failoverTimes = this.failoverTimes.filter((ts) => now - ts < this.failoverWindowMs);
@@ -754,6 +794,7 @@ class MeshController {
     state.traffic.error = message;
     state.traffic.activeNodeId = null;
     state.traffic.connectedAt = null;
+    state.engine.note = this._defaultEngineNote();
     this._persistNow();
     this._commit();
     return undefined;
@@ -796,6 +837,8 @@ class MeshController {
 
     let next = this._fastestOnline(failedId);
     if (!next && engineDead) next = this._fastestOnline(null);
+    // A dead relay can always land on built-in WARP; a dead WARP cannot.
+    if (!next && engineDead && failedNode?.kind !== "warp") next = this._warpNode();
     if (!next) {
       if (!engineDead) {
         // The tunnel is still running; a failed probe is not a reason to kill it.
@@ -815,13 +858,16 @@ class MeshController {
         }
       }
       await this._safeStopEngine();
-      const error = "Relay dropped and no backup relay is online.";
+      const error = failedNode?.kind === "warp"
+        ? "Aether WARP dropped and no relay answered."
+        : "Relay dropped and no backup relay is online.";
       state.status = "error";
       state.traffic.status = "error";
       state.traffic.activeNodeId = null;
       state.traffic.connectedAt = null;
       state.traffic.error = error;
       state.engine.ready = false;
+      state.engine.note = this._defaultEngineNote();
       this._log("error", error);
       this._persistNow();
       this._commit();
@@ -836,7 +882,7 @@ class MeshController {
 
   async _probeAlternates(liveId) {
     const state = this.store.state;
-    const others = state.nodes.filter((node) => node.id !== liveId);
+    const others = this._relayNodes().filter((node) => node.id !== liveId);
     if (others.length === 0) return;
     for (const node of others) {
       state.health[node.id] = {
@@ -882,6 +928,8 @@ class MeshController {
     const liveId = state.traffic.activeNodeId;
     const live = liveId ? this._findNode(liveId) : null;
     if (!live) return;
+    // WARP has no HTTP health endpoint; Aether's reconnect and drop callback cover it.
+    if (live.kind === "warp") return;
 
     this.monitoring = true;
     try {
@@ -1017,6 +1065,7 @@ class MeshController {
     state.traffic.error = null;
     state.traffic.colo = null;
     state.engine.ready = false;
+    state.engine.note = this._defaultEngineNote();
     this.engineReady = false;
     this._persistNow();
   }

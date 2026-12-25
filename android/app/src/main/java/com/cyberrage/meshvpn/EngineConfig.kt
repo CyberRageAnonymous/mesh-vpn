@@ -36,7 +36,12 @@ private val PRIVATE_IPV4 = listOf(
 )
 private val PRIVATE_IPV6 = listOf("::1/128", "fc00::/7", "fe80::/10")
 
-fun buildXrayConfig(node: MeshNode, socksPort: Int, dnsSetting: String): String {
+fun buildXrayConfig(
+    node: MeshNode,
+    socksPort: Int,
+    dnsSetting: String,
+    upstreamSocksPort: Int? = null,
+): String {
     val root = JSONObject()
     root.put("log", JSONObject().put("loglevel", "warning"))
     root.put("stats", JSONObject())
@@ -64,34 +69,55 @@ fun buildXrayConfig(node: MeshNode, socksPort: Int, dnsSetting: String): String 
         .put("settings", JSONObject().put("auth", "noauth").put("udp", true))
     root.put("inbounds", JSONArray().put(socksInbound))
 
-    val wsHost = node.host.ifEmpty { node.sni.ifEmpty { node.address } }
-    val serverName = node.sni.ifEmpty { node.address }
-    val wsSettings = JSONObject()
-        .put("path", node.path)
-        .put("host", wsHost)
-    val tlsSettings = JSONObject()
-        .put("serverName", serverName)
-        .put("fingerprint", node.fingerprint.ifEmpty { "chrome" })
-        .put("alpn", JSONArray().put("http/1.1"))
-    val streamSettings = JSONObject()
-        .put("network", "ws")
-        .put("security", "tls")
-        .put("wsSettings", wsSettings)
-        .put("tlsSettings", tlsSettings)
+    // WARP goes through the local Aether SOCKS listener instead of a relay.
+    // I keep the dns, stats and routing below exactly as they are so traffic
+    // accounting on the "proxy" tag keeps working either way.
+    val useUpstream = node.kind == "warp" || upstreamSocksPort != null
+    val proxyOutbound = if (useUpstream) {
+        val upstreamPort = upstreamSocksPort ?: 1080
+        val server = JSONObject()
+            .put("address", "127.0.0.1")
+            .put("port", upstreamPort)
+        JSONObject()
+            .put("tag", "proxy")
+            .put("protocol", "socks")
+            .put(
+                "settings",
+                JSONObject()
+                    .put("address", "127.0.0.1")
+                    .put("port", upstreamPort)
+                    .put("servers", JSONArray().put(server)),
+            )
+    } else {
+        val wsHost = node.host.ifEmpty { node.sni.ifEmpty { node.address } }
+        val serverName = node.sni.ifEmpty { node.address }
+        val wsSettings = JSONObject()
+            .put("path", node.path)
+            .put("host", wsHost)
+        val tlsSettings = JSONObject()
+            .put("serverName", serverName)
+            .put("fingerprint", node.fingerprint.ifEmpty { "chrome" })
+            .put("alpn", JSONArray().put("http/1.1"))
+        val streamSettings = JSONObject()
+            .put("network", "ws")
+            .put("security", "tls")
+            .put("wsSettings", wsSettings)
+            .put("tlsSettings", tlsSettings)
 
-    val proxyOutbound = JSONObject()
-        .put("tag", "proxy")
-        .put("protocol", "vless")
-        .put(
-            "settings",
-            JSONObject()
-                .put("address", node.address)
-                .put("port", node.port)
-                .put("id", node.uuid)
-                .put("encryption", "none")
-                .put("level", 0),
-        )
-        .put("streamSettings", streamSettings)
+        JSONObject()
+            .put("tag", "proxy")
+            .put("protocol", "vless")
+            .put(
+                "settings",
+                JSONObject()
+                    .put("address", node.address)
+                    .put("port", node.port)
+                    .put("id", node.uuid)
+                    .put("encryption", "none")
+                    .put("level", 0),
+            )
+            .put("streamSettings", streamSettings)
+    }
     val directOutbound = JSONObject()
         .put("tag", "direct")
         .put("protocol", "freedom")

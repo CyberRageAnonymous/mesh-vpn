@@ -1,7 +1,24 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const { buildConfig, checkConfig, findBinary, binName, cleanConfig } = require("../lib/engine.cjs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+const {
+  Engine,
+  buildConfig,
+  checkConfig,
+  findBinary,
+  binName,
+  cleanConfig,
+  findAetherBinary,
+  buildAetherArgs,
+  parseColo,
+  aetherLogTail,
+  aetherDataDir,
+  masqueConfigPath,
+  WARP_READY_TIMEOUT_MS,
+} = require("../lib/engine.cjs");
 
 const UUID = "11111111-2222-3333-4444-555555555555";
 const node = {
@@ -16,6 +33,20 @@ const node = {
   fingerprint: "chrome",
   source: "manual",
   createdAt: 1,
+};
+const warpNode = {
+  id: "aether-warp",
+  kind: "warp",
+  name: "Aether WARP",
+  address: "warp.cloudflare.com",
+  port: 443,
+  uuid: "",
+  path: "",
+  host: "",
+  sni: "",
+  fingerprint: "",
+  source: "builtin",
+  createdAt: 0,
 };
 
 function withEnv(t, key, value) {
@@ -102,4 +133,102 @@ test("cleanConfig returns a detached copy", () => {
   const copy = cleanConfig(cfg);
   copy.outbounds[0].server = "changed.example.com";
   assert.equal(cfg.outbounds[0].server, "edge.example.workers.dev");
+});
+
+test("finds the bundled Aether v2.5.0 binary", (t) => {
+  let bin;
+  try {
+    bin = findAetherBinary();
+  } catch (err) {
+    if (/Aether WARP engine is missing/.test(err?.message || "")) {
+      return t.skip("Aether binary is not fetched locally.");
+    }
+    throw err;
+  }
+  if (!fs.existsSync(bin)) return t.skip("Aether binary is not fetched locally.");
+  const result = spawnSync(bin, ["-v"], { encoding: "utf8", timeout: 15000 });
+  const output = `${result.stdout || ""}${result.stderr || ""}`;
+  assert.equal(result.status, 0, output);
+  assert.match(output.toLowerCase(), /aether/);
+  assert.ok(output.includes("2.5.0"), output);
+});
+
+test("missing Aether binary reports a clear connect error", (t) => {
+  withEnv(t, "MESH_AETHER_PATH", path.join(__dirname, "no-such-aether"));
+  const originalExists = fs.existsSync;
+  fs.existsSync = () => false;
+  t.after(() => { fs.existsSync = originalExists; });
+  assert.throws(() => findAetherBinary(), /Aether WARP engine is missing\. Reinstall Mesh VPN or add a relay\./);
+});
+
+test("WARP config routes through Aether SOCKS5 and passes sing-box check for TUN and proxy-only", () => {
+  for (const proxyOnly of [false, true]) {
+    const cfg = buildConfig(
+      warpNode,
+      { killSwitch: true, dns: "cloudflare" },
+      { proxyOnly, aetherPort: 19876, proxyPort: 17890, clashPort: 19099, clashSecret: "test-secret" },
+    );
+    assert.equal(cfg.outbounds[0].type, "socks");
+    assert.equal(cfg.outbounds[0].tag, "proxy");
+    assert.equal(cfg.outbounds[0].server, "127.0.0.1");
+    assert.equal(cfg.outbounds[0].server_port, 19876);
+    assert.equal(cfg.outbounds[0].version, "5");
+    assert.equal(cfg.inbounds[0].type, proxyOnly ? "mixed" : "tun");
+    assert.equal(cfg.inbounds[0].strict_route ?? undefined, proxyOnly ? undefined : true);
+    assert.equal(cfg.dns.servers[0].detour, "proxy");
+    assert.equal(cfg.dns.servers[0].server, "1.1.1.1");
+    assert.equal(cfg.route.final, "proxy");
+    assert.equal(cfg.experimental.clash_api.external_controller, "127.0.0.1:19099");
+    assert.equal(cfg.experimental.clash_api.secret, "test-secret");
+    const check = checkConfig(cfg);
+    assert.equal(check.ok, true, check.output);
+  }
+});
+
+test("Aether args, paths and WARP timeout match the contract", () => {
+  const args = buildAetherArgs({ port: 19876, configPath: "/tmp/mesh/aether/warp-masque.toml" });
+  assert.deepEqual(args, [
+    "--masque",
+    "--turbo",
+    "-4",
+    "--quick-reconnect",
+    "--bind",
+    "127.0.0.1:19876",
+    "--masque-config",
+    "/tmp/mesh/aether/warp-masque.toml",
+    "--log-level",
+    "info",
+  ]);
+  assert.equal(aetherDataDir("/tmp/mesh"), "/tmp/mesh/aether");
+  assert.equal(masqueConfigPath("/tmp/mesh"), "/tmp/mesh/aether/warp-masque.toml");
+  assert.equal(WARP_READY_TIMEOUT_MS, 60000);
+  assert.throws(() => buildAetherArgs({ port: 0, configPath: "x" }), /valid loopback SOCKS port/);
+});
+
+test("parses colo from Aether logs and redacts captured tails", () => {
+  assert.equal(parseColo("[info] connected via FRA (warp)"), "FRA");
+  assert.equal(parseColo("[info] connected via fra"), null);
+  assert.equal(parseColo("no exit location"), null);
+
+  const logs = [];
+  const colos = [];
+  const engine = new Engine({
+    dataDir: os.tmpdir(),
+    emitLog: (level, message) => logs.push({ level, message }),
+    onColo: (colo) => colos.push(colo),
+  });
+  const secret = "abcdef1234567890abcdef1234567890abcdef12";
+  engine.captureAetherOutput(
+    `[warn] failed handshake ${UUID} https://sub.example.com/sub?token=mysecret ${secret}\n` +
+      "[info] exit location via IAD\n",
+  );
+  assert.deepEqual(colos, ["IAD"]);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].level, "warn");
+  assert.ok(!logs[0].message.includes(UUID));
+  assert.ok(!logs[0].message.includes("sub.example.com"));
+  assert.ok(!logs[0].message.includes("mysecret"));
+  assert.ok(!logs[0].message.includes(secret));
+  assert.ok(!engine.aetherLogBuffer.includes(UUID));
+  assert.ok(!aetherLogTail(`error ${UUID} ${secret}`, 200).includes(UUID));
 });

@@ -24,6 +24,9 @@ jobs:
       - name: Fetch sing-box core
         run: npm run fetch:core
 
+      - name: Fetch Aether WARP engine
+        run: npm run fetch:aether
+
       - name: Build UI
         run: npm run build:ui
 
@@ -70,6 +73,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Fetch Aether WARP engine for Android
+        run: npm run fetch:aether:android
 
       - name: Build UI
         run: npm run build:ui

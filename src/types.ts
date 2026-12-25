@@ -10,9 +10,13 @@ export type ConnectionStatus =
 export type ThemeSetting = "system" | "dark" | "light";
 export type DnsSetting = "cloudflare" | "google";
 export type Platform = "android" | "linux" | "windows" | "macos" | "web";
+export type NodeKind = "vless" | "warp";
 
 export interface MeshNode {
   id: string;
+  // "vless" is an edge relay the user imported. "warp" is the built-in free
+  // Aether WARP node; its relay fields stay empty and it cannot be removed.
+  kind: NodeKind;
   name: string;
   address: string;
   port: number;

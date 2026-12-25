@@ -56,9 +56,13 @@ class MeshStore(context: Context) {
             applySubscriptions(state, loaded.optJSONArray("subscriptions"))
             applyHealth(state, loaded.optJSONObject("health"))
             val active = if (loaded.has("activeNodeId") && !loaded.isNull("activeNodeId")) loaded.optString("activeNodeId") else null
-            state.activeNodeId = if (active != null && state.nodes.any { it.id == active }) active else state.nodes.firstOrNull()?.id
+            // Leave this null when the saved pick is gone; ensureBuiltinWarp
+            // below then defaults the selection to WARP.
+            state.activeNodeId = if (active != null && state.nodes.any { it.id == active }) active else null
             applyLogs(state, loaded.optJSONArray("logs"))
         }
+
+        ensureBuiltinWarp(state)
 
         state.status = "disconnected"
         state.traffic = state.traffic.copy(
@@ -137,14 +141,34 @@ class MeshStore(context: Context) {
         state.traffic = state.traffic.copy(totalUp = totalUp, totalDown = totalDown)
     }
 
+    // WARP is built in, so I put it back first on every load. A saved warp
+    // entry is replaced by the canonical one instead of being duplicated.
+    private fun ensureBuiltinWarp(state: MeshState) {
+        val relays = state.nodes.filter { it.kind != "warp" && it.id != WARP_NODE_ID }
+        state.nodes = (listOf(builtinWarpNode()) + relays).toMutableList()
+        state.health.remove(WARP_NODE_ID)
+        if (state.activeNodeId == null || state.nodes.none { it.id == state.activeNodeId }) {
+            state.activeNodeId = WARP_NODE_ID
+        }
+    }
+
     private fun applyNodes(state: MeshState, array: JSONArray?) {
         if (array == null) return
         val nodes = ArrayList<MeshNode>()
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
             val id = obj.optString("id", "").trim()
+            // Old saved nodes have no kind; they are relays.
+            val kind = if (obj.optString("kind", "vless").trim().lowercase() == "warp") "warp" else "vless"
             val uuid = obj.optString("uuid", "").trim()
-            if (id.isEmpty() || uuid.isEmpty()) continue
+            if (id.isEmpty()) continue
+            if (kind == "warp") {
+                // I rebuild this one canonically in ensureBuiltinWarp, and
+                // warp legitimately has no uuid.
+                if (nodes.none { it.id == WARP_NODE_ID }) nodes.add(builtinWarpNode())
+                continue
+            }
+            if (uuid.isEmpty()) continue
             val address = obj.optString("address", "").trim()
             val port = obj.intOrNull("port")?.takeIf { it in 1..65535 } ?: 443
             var path = obj.optString("path", "/mesh").trim().ifEmpty { "/mesh" }
@@ -160,6 +184,7 @@ class MeshStore(context: Context) {
             nodes.add(
                 MeshNode(
                     id = id,
+                    kind = kind,
                     name = name,
                     address = address,
                     port = port,
@@ -200,6 +225,7 @@ class MeshStore(context: Context) {
         val keys = obj.keys()
         while (keys.hasNext()) {
             val id = keys.next()
+            if (id == WARP_NODE_ID) continue
             val entry = obj.optJSONObject(id) ?: continue
             val status = entry.optString("status", "unknown")
             if (status == "checking") continue

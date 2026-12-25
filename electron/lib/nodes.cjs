@@ -65,6 +65,7 @@ function parseVlessLink(raw, options = {}) {
   const subscriptionId = options.subscriptionId;
   const node = {
     id: stableNodeId(`${uuid}@${address}:${port}${path}`, source, subscriptionId),
+    kind: "vless",
     name: name.charAt(0).toUpperCase() + name.slice(1),
     address,
     port,
@@ -120,6 +121,7 @@ function manualToNode(input) {
   if (!path.startsWith("/")) path = `/${path}`;
   const node = {
     id: stableNodeId(`${uuid}@${address}:${port}${path}`, "manual"),
+    kind: "vless",
     name,
     address,
     port,

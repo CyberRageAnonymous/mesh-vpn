@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { MeshController } = require("../lib/controller.cjs");
-const { AppStore } = require("../lib/store.cjs");
+const { AppStore, BUILTIN_WARP_NODE } = require("../lib/store.cjs");
 const nodesLib = require("../lib/nodes.cjs");
 
 const UUID = "11111111-2222-3333-4444-555555555555";
@@ -45,6 +45,10 @@ class FakeEngine {
 
   traffic(payload) {
     this.onTraffic?.(payload);
+  }
+
+  colo(code) {
+    this.onColo?.(code);
   }
 }
 
@@ -123,7 +127,8 @@ test("getState returns the contract shape", async (t) => {
   assert.equal(state.version, "0.1.0");
   assert.equal(state.platform, "linux");
   assert.equal(state.status, "disconnected");
-  assert.deepEqual(state.nodes, []);
+  assert.deepEqual(state.nodes, [BUILTIN_WARP_NODE]);
+  assert.equal(state.activeNodeId, "aether-warp");
   assert.equal(state.settings.smartRoute, true);
   assert.equal(state.traffic.status, "disconnected");
   assert.equal(state.engine.mode, "tun");
@@ -131,10 +136,26 @@ test("getState returns the contract shape", async (t) => {
   await assert.rejects(() => controller.handle("nope", {}), /Unknown method/);
 });
 
-test("connect without relays fails clearly", async (t) => {
-  const { controller, engine } = setup(t);
-  await assert.rejects(() => controller.connect(), /Add a relay first/);
-  assert.equal(engine.startCalls.length, 0);
+test("connect with no user relays uses built-in WARP right away", async (t) => {
+  const { controller, engine, calls } = setup(t);
+  const state = await controller.connect();
+  assert.equal(state.status, "connected");
+  assert.equal(state.activeNodeId, "aether-warp");
+  assert.equal(state.traffic.activeNodeId, "aether-warp");
+  assert.equal(state.engine.note, "Aether WARP (free WARP)");
+  assert.equal(engine.startCalls.length, 1);
+  assert.equal(engine.startCalls[0].node.kind, "warp");
+  assert.equal(calls.tested, 0);
+  assert.equal(state.health["aether-warp"], undefined);
+});
+
+test("proxy-only WARP note mentions the local proxy", async (t) => {
+  const { controller } = setup(t, { proxyOnly: true });
+  let state = await controller.connect();
+  assert.equal(state.engine.mode, "proxy");
+  assert.equal(state.engine.note, "Aether WARP (free WARP) · local proxy");
+  state = await controller.disconnect();
+  assert.equal(state.engine.note, "Local proxy mode (MESH_PROXY_ONLY)");
 });
 
 test("smart route tests relays and connects to the fastest online one", async (t) => {
@@ -160,17 +181,21 @@ test("smart route tests relays and connects to the fastest online one", async (t
   assert.ok(events.some((e) => e.type === "state" && e.state.status === "connecting"));
 });
 
-test("smart route throws when every relay is offline", async (t) => {
+test("smart route picks WARP when every relay is offline", async (t) => {
   const { controller, engine } = setup(t, {
     offline: new Set(["a.example.workers.dev", "b.example.workers.dev"]),
   });
-  await addRelay(controller, "A");
+  const a = await addRelay(controller, "A");
   await addRelay(controller, "B");
-  await assert.rejects(() => controller.connect(), /No live relays\. Try testing again\./);
-  assert.equal(controller.store.state.status, "disconnected");
-  assert.equal(controller.store.state.traffic.status, "disconnected");
-  assert.equal(engine.startCalls.length, 0);
-  assert.equal(controller.store.state.health[controller.store.state.nodes[0].id].status, "offline");
+  const state = await controller.connect();
+  assert.equal(state.status, "connected");
+  assert.equal(state.activeNodeId, "aether-warp");
+  assert.equal(state.traffic.activeNodeId, "aether-warp");
+  assert.equal(state.engine.note, "Aether WARP (free WARP)");
+  assert.equal(engine.startCalls.length, 1);
+  assert.equal(engine.startCalls[0].node.kind, "warp");
+  assert.equal(state.health[a.id].status, "offline");
+  assert.equal(state.health["aether-warp"], undefined);
 });
 
 test("testNodes marks checking, stores results and logs a summary", async (t) => {
@@ -190,6 +215,7 @@ test("testNodes marks checking, stores results and logs a summary", async (t) =>
   assert.equal(state.health[ok.id].status, "online");
   assert.equal(state.health[ok.id].latencyMs, 25);
   assert.equal(state.health[bad.id].status, "offline");
+  assert.equal(state.health["aether-warp"], undefined);
   assert.ok(state.logs.some((l) => /Tested 2 relays: 1 online\./.test(l.message)));
   assert.ok(events.some((e) => e.type === "state" && e.state.health[ok.id]?.status === "checking"));
 });
@@ -370,11 +396,59 @@ test("engine exit without auto failover lands in error and keeps selection", asy
   assert.ok(state.logs.some((l) => l.level === "warn" && /Relay dropped/.test(l.message)));
 });
 
-test("failover without a live backup reports a clear error", async (t) => {
+test("relay failover falls back to built-in WARP when no relay answers", async (t) => {
   const { controller, engine } = setup(t);
   const fast = await addRelay(controller, "Fast", "fast.example.workers.dev");
   const backup = await addRelay(controller, "Backup", "backup.example.workers.dev");
   await controller.connect();
+  controller.testNodesFn = async (list, { onResult } = {}) => {
+    const results = {};
+    for (const node of list) {
+      assert.notEqual(node.kind, "warp");
+      const health = makeHealth(node.id, { online: false });
+      results[node.id] = health;
+      onResult?.(health);
+    }
+    return results;
+  };
+  await engine.exit({ message: "Engine stopped unexpectedly (exit 2)." });
+  const state = controller.snapshot();
+  assert.equal(state.status, "connected");
+  assert.equal(state.activeNodeId, "aether-warp");
+  assert.equal(state.traffic.activeNodeId, "aether-warp");
+  assert.equal(state.engine.note, "Aether WARP (free WARP)");
+  assert.equal(engine.startCalls.at(-1).node.kind, "warp");
+  assert.equal(engine.isRunning(), true);
+  assert.equal(state.health[fast.id].status, "offline");
+  assert.equal(state.health[backup.id].status, "offline");
+  assert.equal(state.health["aether-warp"], undefined);
+  assert.ok(state.logs.some((l) => /Switching to Aether WARP/.test(l.message)));
+});
+
+test("WARP drop switches to the fastest online relay", async (t) => {
+  const { controller, engine } = setup(t, {
+    latencies: { "slow.example.workers.dev": 90, "fast.example.workers.dev": 20 },
+  });
+  await addRelay(controller, "Slow", "slow.example.workers.dev");
+  const fast = await addRelay(controller, "Fast", "fast.example.workers.dev");
+  let state = await controller.connect({ nodeId: "aether-warp" });
+  assert.equal(state.engine.note, "Aether WARP (free WARP)");
+
+  await engine.exit({ message: "Aether WARP stopped unexpectedly (exit 1)." });
+  state = controller.snapshot();
+  assert.equal(state.status, "connected");
+  assert.equal(state.activeNodeId, fast.id);
+  assert.equal(state.traffic.activeNodeId, fast.id);
+  assert.equal(state.engine.note, null);
+  assert.equal(engine.startCalls.at(-1).node.id, fast.id);
+  assert.equal(state.health["aether-warp"], undefined);
+  assert.ok(state.logs.some((l) => /Aether WARP dropped/.test(l.message)));
+  assert.ok(state.logs.some((l) => /Switching to Fast/.test(l.message)));
+});
+
+test("WARP drop with no live relays lands in error and stops the engine", async (t) => {
+  const { controller, engine } = setup(t);
+  await controller.connect({ nodeId: "aether-warp" });
   controller.testNodesFn = async (list, { onResult } = {}) => {
     const results = {};
     for (const node of list) {
@@ -384,17 +458,17 @@ test("failover without a live backup reports a clear error", async (t) => {
     }
     return results;
   };
-  await engine.exit({ message: "Engine stopped unexpectedly (exit 2)." });
+  await engine.exit({ message: "Aether WARP stopped unexpectedly (exit 1)." });
   const state = controller.snapshot();
   assert.equal(state.status, "error");
   assert.equal(state.traffic.status, "error");
-  assert.match(state.traffic.error, /no backup relay is online/i);
+  assert.match(state.traffic.error, /Aether WARP dropped and no relay answered/);
   assert.equal(state.traffic.activeNodeId, null);
-  assert.equal(state.activeNodeId, fast.id);
-  assert.equal(state.health[fast.id].status, "offline");
-  assert.equal(state.health[backup.id].status, "offline");
+  assert.equal(state.activeNodeId, "aether-warp");
+  assert.equal(state.engine.ready, false);
+  assert.equal(state.engine.note, null);
   assert.equal(engine.isRunning(), false);
-  assert.ok(state.logs.some((l) => l.level === "error" && /no backup relay/i.test(l.message)));
+  assert.equal(state.health["aether-warp"], undefined);
 });
 
 test("repeated engine drops stop retrying after the failover limit", async (t) => {
@@ -520,16 +594,17 @@ test("removeNode disconnects only when removing the live relay", async (t) => {
   assert.equal(controller.store.state.activeNodeId, fast.id);
 
   let state = await controller.removeNode({ nodeId: backup.id });
-  assert.equal(state.nodes.length, 1);
+  assert.equal(state.nodes.length, 2);
+  assert.equal(state.nodes[0].id, "aether-warp");
   assert.equal(state.status, "connected");
   assert.equal(state.traffic.activeNodeId, fast.id);
   assert.equal(engine.isRunning(), true);
   assert.equal(engine.stopCalls, 0);
 
   state = await controller.removeNode({ nodeId: fast.id });
-  assert.deepEqual(state.nodes, []);
+  assert.deepEqual(state.nodes, [BUILTIN_WARP_NODE]);
   assert.equal(state.status, "disconnected");
-  assert.equal(state.activeNodeId, null);
+  assert.equal(state.activeNodeId, "aether-warp");
   assert.equal(state.traffic.activeNodeId, null);
   assert.equal(state.engine.ready, false);
   assert.equal(engine.isRunning(), false);
@@ -541,11 +616,14 @@ test("addNodes handles auto detection, links, manual duplicates and rejections",
   const { controller } = setup(t);
   const link = `vless://${UUID}@auto.example.workers.dev:443?encryption=none&security=tls&sni=auto.example.workers.dev&fp=chrome&type=ws&host=auto.example.workers.dev&path=%2Fmesh#Auto%20Edge`;
   let state = await controller.addNodes({ kind: "auto", value: link });
-  assert.equal(state.nodes.length, 1);
-  assert.equal(state.nodes[0].name, "Auto Edge");
-  assert.equal(state.nodes[0].source, "manual");
-  assert.equal(state.activeNodeId, state.nodes[0].id);
-  assert.ok(state.health[state.nodes[0].id]);
+  assert.equal(state.nodes.length, 2);
+  assert.equal(state.nodes[0].id, "aether-warp");
+  const added = state.nodes[1];
+  assert.equal(added.name, "Auto Edge");
+  assert.equal(added.source, "manual");
+  assert.equal(added.kind, "vless");
+  assert.equal(state.activeNodeId, "aether-warp");
+  assert.ok(state.health[added.id]);
 
   await assert.rejects(() => controller.addNodes({ kind: "auto", value: link }), /already in your Mesh/);
   await assert.rejects(() => controller.addNodes({ kind: "auto", value: "vmess://whatever" }), /Expected a vless:\/\/ link/);
@@ -572,7 +650,7 @@ test("subscriptions import, replace their own relays, keep old nodes on failure 
   });
   await addRelay(controller, "Manual", "manual.example.workers.dev");
   let state = await controller.addNodes({ kind: "subscription", value: subUrl });
-  assert.equal(state.nodes.length, 3);
+  assert.equal(state.nodes.length, 4);
   assert.equal(state.subscriptions.length, 1);
   assert.equal(state.subscriptions[0].error, null);
   assert.equal(state.nodes.filter((n) => n.source === "subscription").length, 2);
@@ -658,9 +736,8 @@ test("copyText and openExternal validate input", async (t) => {
   await assert.rejects(() => controller.copyText({ text: "x".repeat(200_001) }), /too large/);
 });
 
-test("autoConnect only runs when enabled and relays exist", async (t) => {
+test("autoConnect works with only built-in WARP when enabled", async (t) => {
   const { controller } = setup(t);
-  await addRelay(controller, "One");
   assert.equal(await controller.autoConnect(), false);
   assert.equal(controller.store.state.status, "disconnected");
 
@@ -673,6 +750,7 @@ test("autoConnect only runs when enabled and relays exist", async (t) => {
   });
   assert.equal(await controller.autoConnect(), true);
   assert.equal(controller.store.state.status, "connected");
+  assert.equal(controller.store.state.traffic.activeNodeId, "aether-warp");
 
   process.env.MESH_NO_AUTOCONNECT = "1";
   assert.equal(await controller.autoConnect(), false);
@@ -691,6 +769,67 @@ test("shutdown stops the engine and saves state", async (t) => {
   await controller.shutdown();
   assert.equal(engine.isRunning(), false);
   const saved = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-  assert.equal(saved.nodes[0].id, node.id);
+  assert.equal(saved.nodes[0].id, "aether-warp");
+  assert.ok(saved.nodes.some((n) => n.id === node.id));
   assert.equal(saved.status, "disconnected");
+});
+
+test("removeNode rejects built-in WARP and testNodes never probes it", async (t) => {
+  const { controller, calls } = setup(t);
+  await assert.rejects(
+    () => controller.removeNode({ nodeId: "aether-warp" }),
+    /Aether WARP is built in and cannot be removed\./,
+  );
+  assert.equal(controller.store.state.nodes[0].id, "aether-warp");
+  let state = await controller.testNodes();
+  assert.equal(calls.tested, 0);
+  assert.equal(state.health["aether-warp"], undefined);
+  assert.ok(!state.logs.some((l) => /Tested 1 relay/.test(l.message)));
+
+  await addRelay(controller, "One", "one.example.workers.dev");
+  state = await controller.testNodes();
+  assert.equal(calls.tested, 1);
+  assert.equal(state.health["aether-warp"], undefined);
+});
+
+test("monitor skips the HTTP probe while WARP is live and applies colo events", async (t) => {
+  const { controller, engine, calls } = setup(t);
+  let probes = 0;
+  controller.probeNode = async () => {
+    probes += 1;
+    throw new Error("WARP must not be probed over HTTP");
+  };
+  const state = await controller.connect({ nodeId: "aether-warp" });
+  assert.equal(state.engine.note, "Aether WARP (free WARP)");
+  await controller._monitorTick();
+  assert.equal(probes, 0);
+  assert.equal(calls.tested, 0);
+  assert.equal(controller.snapshot().status, "connected");
+
+  engine.colo("FRA");
+  assert.equal(controller.snapshot().traffic.colo, "FRA");
+  engine.colo("not-a-colo");
+  assert.equal(controller.snapshot().traffic.colo, "FRA");
+  await controller.disconnect();
+  engine.colo("IAD"); // stale event after disconnect
+  assert.equal(controller.snapshot().traffic.colo, null);
+});
+
+test("WARP colo logged while connecting is kept once connected", async (t) => {
+  const { controller, engine } = setup(t);
+  // Mirrors the real engine, which remembers the colo it parsed before start() resolves.
+  engine.colo = "NRT";
+  const state = await controller.connect({ nodeId: "aether-warp" });
+  assert.equal(state.status, "connected");
+  assert.equal(state.traffic.colo, "NRT");
+});
+
+test("engine errors reset the WARP note", async (t) => {
+  const { controller, engine } = setup(t);
+  engine.nextError = new Error("Aether WARP engine is missing. Reinstall Mesh VPN or add a relay.");
+  const state = await controller.connect({ nodeId: "aether-warp" });
+  assert.equal(state.status, "error");
+  assert.match(state.traffic.error, /Aether WARP engine is missing/);
+  assert.equal(state.engine.note, null);
+  assert.equal(state.engine.ready, false);
 });

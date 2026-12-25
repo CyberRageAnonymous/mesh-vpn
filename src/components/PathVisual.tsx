@@ -8,6 +8,7 @@ export function PathVisual({ state, now }: { state: MeshState; now: number }) {
   const isLive = state.status === "connected";
   const liveId = state.traffic.activeNodeId ?? state.activeNodeId;
   const relay = state.nodes.find((n) => n.id === liveId) ?? state.nodes[0] ?? null;
+  const relayIsWarp = relay?.kind === "warp";
   const colo = state.traffic.colo ?? (relay ? state.health[relay.id]?.colo : null) ?? null;
   const hasRelay = state.nodes.length > 0;
 
@@ -43,7 +44,7 @@ export function PathVisual({ state, now }: { state: MeshState; now: number }) {
             <Waypoints size={23} strokeWidth={1.9} aria-hidden="true" />
           </div>
           <div>
-            <div className="path-node-label">{colo ?? (hasRelay ? "Edge" : "No relay")}</div>
+            <div className="path-node-label">{colo ?? (relayIsWarp ? "WARP" : hasRelay ? "Edge" : "No relay")}</div>
             <div className="path-node-sub">{relay ? relay.name : "Add one below"}</div>
           </div>
         </div>

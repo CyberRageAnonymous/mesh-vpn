@@ -30,6 +30,7 @@ function log(level: LogEntry["level"], message: string): LogEntry {
 
 function demoNode(partial: Partial<MeshNode> & { id: string; name: string; address: string }): MeshNode {
   return {
+    kind: "vless",
     port: 443,
     uuid: "00000000-0000-4000-8000-000000000001",
     path: "/mesh",
@@ -100,6 +101,7 @@ function parseVlessLink(raw: string): MeshNode {
   if (!path.startsWith("/")) path = `/${path}`;
   return {
     id: `link-${hashString(`${uuid}@${address}${path}`)}`,
+    kind: "vless",
     name: name.charAt(0).toUpperCase() + name.slice(1),
     address,
     port: url.port ? Number(url.port) : 443,
@@ -134,6 +136,7 @@ function manualToNode(input: ManualNodeInput): MeshNode {
   if (!path.startsWith("/")) path = `/${path}`;
   return {
     id: `manual-${hashString(`${uuid}@${address}${path}`)}`,
+    kind: "vless",
     name,
     address,
     port,
@@ -148,6 +151,21 @@ function manualToNode(input: ManualNodeInput): MeshNode {
 }
 
 export function createMockHost(emit: Emit) {
+  // The built-in free node every host keeps first. No UUID, no path, no config.
+  const warp: MeshNode = {
+    id: "aether-warp",
+    kind: "warp",
+    name: "Aether WARP",
+    address: "warp.cloudflare.com",
+    port: 443,
+    uuid: "",
+    path: "",
+    host: "",
+    sni: "",
+    fingerprint: "",
+    source: "builtin",
+    createdAt: 0,
+  };
   const fra = demoNode({ id: "demo-fra", name: "Frankfurt Edge", address: "mesh-fra.example.workers.dev", uuid: "11111111-1111-4111-8111-111111111111" });
   const ams = demoNode({ id: "demo-ams", name: "Amsterdam Edge", address: "mesh-ams.example.workers.dev", uuid: "22222222-2222-4222-8222-222222222222" });
   const sin = demoNode({ id: "demo-sin", name: "Singapore Edge", address: "mesh-sin.example.workers.dev", uuid: "33333333-3333-4333-8333-333333333333" });
@@ -165,9 +183,9 @@ export function createMockHost(emit: Emit) {
     version: "0.1.0",
     platform: "web",
     status: "disconnected",
-    nodes: [fra, ams, sin],
+    nodes: [warp, fra, ams, sin],
     health: { [fra.id]: healthOf(fra), [ams.id]: healthOf(ams), [sin.id]: healthOf(sin) },
-    activeNodeId: fra.id,
+    activeNodeId: warp.id,
     settings: {
       theme: "dark",
       autoConnect: false,
@@ -192,7 +210,7 @@ export function createMockHost(emit: Emit) {
     subscriptions: [],
     logs: [
       log("info", "Mesh VPN started (demo host)."),
-      log("info", "3 relays loaded. Smart Route is on."),
+      log("info", "3 relays loaded. Free Aether WARP is ready. Smart Route is on."),
       log("info", "Health check complete: Frankfurt 24 ms, Amsterdam 39 ms, Singapore 141 ms."),
     ],
     engine: { mode: "proxy", ready: true, note: "Demo engine — browser preview only" },
@@ -243,10 +261,12 @@ export function createMockHost(emit: Emit) {
     }, 1600);
   };
 
-  const fastestOnline = (): MeshNode | null => {
+  // Relays only — WARP never appears in health, so it never wins here.
+  const fastestOnlineRelay = (): MeshNode | null => {
     let best: MeshNode | null = null;
     let bestMs = Infinity;
     for (const node of state.nodes) {
+      if (node.kind === "warp") continue;
       const h = state.health[node.id];
       if (h && h.status === "online" && h.latencyMs !== null && h.latencyMs < bestMs) {
         best = node;
@@ -267,29 +287,44 @@ export function createMockHost(emit: Emit) {
 
         case "connect": {
           const requestedId = typeof params.nodeId === "string" ? params.nodeId : undefined;
-          if (state.nodes.length === 0) return fail("Add a relay first.");
+          const warpNode = state.nodes.find((n) => n.kind === "warp") ?? null;
           let picked: MeshNode | null = null;
-          if (requestedId) picked = state.nodes.find((n) => n.id === requestedId) ?? null;
-          if (!picked && state.settings.smartRoute) picked = fastestOnline();
-          if (!picked) picked = state.nodes.find((n) => n.id === state.activeNodeId) ?? state.nodes[0] ?? null;
-          if (!picked) return fail("No live relays. Try testing again.");
+          if (requestedId) {
+            picked = state.nodes.find((n) => n.id === requestedId) ?? null;
+            if (picked) state.settings.smartRoute = false;
+          }
+          if (!picked) {
+            // Smart Route (or nothing valid selected): fastest live relay,
+            // else fall back to the built-in WARP node. WARP needs no config,
+            // so it answers even with zero relays.
+            const hasCurrent = state.nodes.some((n) => n.id === state.activeNodeId);
+            if (state.settings.smartRoute || !hasCurrent) {
+              picked = fastestOnlineRelay() ?? warpNode;
+              if (!picked) return fail("No live relays. Try testing again.");
+            } else {
+              picked = state.nodes.find((n) => n.id === state.activeNodeId) ?? warpNode;
+              if (!picked) return fail("No live relays. Try testing again.");
+            }
+          }
+          const isWarp = picked.kind === "warp";
           state.activeNodeId = picked.id;
           setStatus("connecting");
           state.traffic.error = null;
-          pushLog("info", `Connecting via ${picked.name}…`);
+          pushLog("info", isWarp ? "Connecting via Aether WARP…" : `Connecting via ${picked.name}…`);
           broadcast();
           const captured = picked;
           later(() => {
             setStatus("connected");
             state.traffic.activeNodeId = captured.id;
             state.traffic.connectedAt = Date.now();
-            state.traffic.colo = state.health[captured.id]?.colo ?? coloFor(captured);
+            state.traffic.colo = isWarp ? "FRA" : state.health[captured.id]?.colo ?? coloFor(captured);
             state.traffic.sessionUp = 0;
             state.traffic.sessionDown = 0;
-            pushLog("info", `Connected via ${captured.name} (${state.traffic.colo}).`);
+            state.engine.note = isWarp ? "Aether WARP (free WARP)" : null;
+            pushLog("info", isWarp ? "Connected via Aether WARP (FRA)." : `Connected via ${captured.name} (${state.traffic.colo}).`);
             broadcast();
             startTraffic();
-          }, 950);
+          }, isWarp ? 650 : 900);
           return ok({ ...snapshot(), status: "connecting", traffic: { ...state.traffic, status: "connecting" } });
         }
 
@@ -306,6 +341,7 @@ export function createMockHost(emit: Emit) {
             state.traffic.upBps = 0;
             state.traffic.downBps = 0;
             state.traffic.colo = null;
+            state.engine.note = null;
             pushLog("info", "Disconnected.");
             broadcast();
           }, 550);
@@ -363,6 +399,7 @@ export function createMockHost(emit: Emit) {
           const nodeId = String(params.nodeId ?? "");
           const node = state.nodes.find((n) => n.id === nodeId);
           if (!node) return fail("That relay is already gone.");
+          if (node.kind === "warp") return fail("Aether WARP is built in and cannot be removed.");
           state.nodes = state.nodes.filter((n) => n.id !== nodeId);
           delete state.health[nodeId];
           if (state.activeNodeId === nodeId) state.activeNodeId = state.nodes[0]?.id ?? null;
@@ -375,7 +412,14 @@ export function createMockHost(emit: Emit) {
         }
 
         case "testNodes": {
-          for (const node of state.nodes) {
+          const relays = state.nodes.filter((n) => n.kind !== "warp");
+          if (relays.length === 0) {
+            // WARP has no health to check; saying "Testing 0 relays" is silly.
+            pushLog("info", "No relays to test. Free Aether WARP is always ready.");
+            broadcast();
+            return ok(snapshot());
+          }
+          for (const node of relays) {
             state.health[node.id] = {
               nodeId: node.id,
               status: "checking",
@@ -385,20 +429,20 @@ export function createMockHost(emit: Emit) {
               error: null,
             };
           }
-          pushLog("info", `Testing ${state.nodes.length} relay${state.nodes.length === 1 ? "" : "s"}…`);
+          pushLog("info", `Testing ${relays.length} relay${relays.length === 1 ? "" : "s"}…`);
           broadcast();
           later(() => {
-            for (const node of state.nodes) {
-              if (Math.random() < 0.08 && state.nodes.length > 1) {
+            for (const node of relays) {
+              if (Math.random() < 0.08 && relays.length > 1) {
                 state.health[node.id] = { nodeId: node.id, status: "offline", latencyMs: null, colo: null, lastChecked: Date.now(), error: "No response" };
               } else {
                 state.health[node.id] = healthOf(node);
               }
             }
-            const online = state.nodes.filter((n) => state.health[n.id]?.status === "online").length;
-            pushLog("info", `Health check complete: ${online} of ${state.nodes.length} relays online.`);
+            const online = relays.filter((n) => state.health[n.id]?.status === "online").length;
+            pushLog("info", `Health check complete: ${online} of ${relays.length} relays online.`);
             if (state.settings.smartRoute) {
-              const best = fastestOnline();
+              const best = fastestOnlineRelay();
               if (best) state.activeNodeId = best.id;
             }
             broadcast();

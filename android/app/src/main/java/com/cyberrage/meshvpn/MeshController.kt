@@ -240,14 +240,18 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun ensureHealth(nodeId: String) {
+        if (findNode(nodeId)?.kind == "warp") return
         if (!state.health.containsKey(nodeId)) {
             state.health[nodeId] = NodeHealth.unknown(nodeId)
         }
     }
 
+    private fun warpNode(): MeshNode? = state.nodes.firstOrNull { it.kind == "warp" }
+
     private fun fastestOnline(excludeId: String? = null): MeshNode? {
         return state.nodes
             .asSequence()
+            .filter { it.kind != "warp" }
             .filter { it.id != excludeId }
             .mapNotNull { node ->
                 val health = state.health[node.id]
@@ -478,6 +482,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     private fun removeNode(params: JSONObject): JSONObject {
         val nodeId = params.optString("nodeId", "")
         val node = findNode(nodeId) ?: throw MeshException("Relay not found.")
+        if (node.kind == "warp") {
+            throw MeshException("Aether WARP is built in and cannot be removed.")
+        }
         val removingLive = state.traffic.activeNodeId == nodeId ||
             (state.activeNodeId == nodeId && state.status in setOf("connected", "connecting", "error"))
         if (removingLive && (state.status == "connected" || state.status == "connecting" || engineReady)) {
@@ -521,11 +528,11 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun testNodesRpc(): JSONObject {
-        val nodes = state.nodes.toList()
-        if (nodes.isEmpty()) return snapshot()
+        val relays = state.nodes.filter { it.kind != "warp" }
+        if (relays.isEmpty()) return snapshot()
         testAll()
-        val online = state.nodes.count { state.health[it.id]?.status == "online" }
-        addLog("info", "Tested ${nodes.size} relay${if (nodes.size == 1) "" else "s"}: $online online.")
+        val online = relays.count { state.health[it.id]?.status == "online" }
+        addLog("info", "Tested ${relays.size} relay${if (relays.size == 1) "" else "s"}: $online online.")
         commit()
         return snapshot()
     }
@@ -593,7 +600,10 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun testAll(): Map<String, NodeHealth> {
-        val nodes = state.nodes.toList()
+        for (node in state.nodes) {
+            if (node.kind == "warp") state.health.remove(node.id)
+        }
+        val nodes = state.nodes.filter { it.kind != "warp" }
         if (nodes.isEmpty()) return emptyMap()
         for (node in nodes) {
             val prev = state.health[node.id]
@@ -621,7 +631,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun probeAlternates(liveId: String) {
-        val others = state.nodes.filter { it.id != liveId }
+        val others = state.nodes.filter { it.id != liveId && it.kind != "warp" }
         if (others.isEmpty()) return
         for (node in others) {
             val prev = state.health[node.id]
@@ -663,9 +673,13 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         } else {
             val current = if (state.settings.smartRoute) null else findNode(state.activeNodeId)
             if (state.settings.smartRoute || current == null) {
-                testAll()
-                target = fastestOnline()
-                if (target == null) throw MeshException("No live relays. Try testing again.")
+                val relays = state.nodes.filter { it.kind != "warp" }
+                if (relays.isEmpty()) {
+                    target = warpNode() ?: throw MeshException("No live relays. Try testing again.")
+                } else {
+                    testAll()
+                    target = fastestOnline() ?: warpNode() ?: throw MeshException("No live relays. Try testing again.")
+                }
                 state.activeNodeId = target.id
             } else {
                 target = current
@@ -722,7 +736,11 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         }
 
         engineReady = true
-        state.engine = EngineInfo("tun", true, null)
+        state.engine = if (node.kind == "warp") {
+            EngineInfo("tun", true, "Aether WARP (free WARP)")
+        } else {
+            EngineInfo("tun", true, null)
+        }
         state.status = "connected"
         state.traffic = state.traffic.copy(
             status = "connected",
@@ -784,7 +802,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 }
             }
             return try {
-                future.get(30, TimeUnit.SECONDS)
+                future.get(70, TimeUnit.SECONDS)
             } catch (_: Exception) {
                 EngineStartResult(false, "The tunnel did not start in time.")
             }
@@ -940,12 +958,12 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         if (isPendingStart()) return
         stopMonitor()
         engineReady = false
-        state.engine = state.engine.copy(ready = false)
+        state.engine = EngineInfo("tun", false, null)
 
         val failedId = state.traffic.activeNodeId ?: state.activeNodeId
         val failedNode = findNode(failedId)
         val message = redact(rawMessage.ifBlank { "Tunnel stopped unexpectedly." })
-        if (failedId != null) {
+        if (failedId != null && failedNode?.kind != "warp") {
             state.health[failedId] = NodeHealth(
                 failedId,
                 "offline",
@@ -956,7 +974,11 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             )
         }
         state.traffic = state.traffic.copy(colo = null, upBps = 0, downBps = 0)
-        addLog("warn", "Relay dropped: $message")
+        if (failedNode?.kind == "warp") {
+            addLog("warn", "Aether WARP dropped: $message")
+        } else {
+            addLog("warn", "Relay dropped: $message")
+        }
 
         val now = System.currentTimeMillis()
         failoverTimes = failoverTimes.filter { now - it < failoverWindowMs }.toMutableList()
@@ -1001,6 +1023,20 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
         var next = fastestOnline(failedId)
         if (next == null && engineDead) next = fastestOnline(null)
+
+        if (failedNode?.kind == "warp") {
+            if (next != null) {
+                state.activeNodeId = next.id
+                addLog("info", "Switching to ${next.name}.")
+                startEngineFor(next, resetFailover = false, interactive = false)
+                return
+            }
+            val error = "Aether WARP dropped and no backup relay is online."
+            addLog("error", error)
+            failToError(error)
+            return
+        }
+
         if (next == null) {
             if (!engineDead) {
                 // The tunnel is still running; a failed probe is not a reason to kill it.
@@ -1014,10 +1050,23 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                         error = null,
                     )
                     engineReady = true
-                    state.engine = EngineInfo("tun", true, null)
+                    state.engine = if (current.kind == "warp") {
+                        EngineInfo("tun", true, "Aether WARP (free WARP)")
+                    } else {
+                        EngineInfo("tun", true, null)
+                    }
                     addLog("warn", "No backup relay answered. Staying on ${current.name}.")
                     commit()
                     startMonitor()
+                    return
+                }
+            }
+            if (engineDead) {
+                val warp = warpNode()
+                if (warp != null) {
+                    state.activeNodeId = warp.id
+                    addLog("info", "Switching to Aether WARP.")
+                    startEngineFor(warp, resetFailover = false, interactive = false)
                     return
                 }
             }
@@ -1082,6 +1131,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         if (state.status != "connected" || !engineReady) return
         val liveId = state.traffic.activeNodeId
         val live = findNode(liveId) ?: return
+        if (live.kind == "warp") return
         val health = try {
             probeNode(live)
         } catch (err: Throwable) {
@@ -1210,6 +1260,18 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         worker.execute {
             if (isPendingStart()) return@execute
             handleEngineExit(message)
+        }
+    }
+
+    override fun onEngineColo(nodeId: String, colo: String) {
+        worker.execute {
+            if (state.status != "connected" || !engineReady) return@execute
+            val live = findNode(state.traffic.activeNodeId) ?: return@execute
+            if (live.kind != "warp" || live.id != nodeId) return@execute
+            val clean = colo.trim()
+            if (clean.isEmpty() || clean == state.traffic.colo) return@execute
+            state.traffic = state.traffic.copy(colo = clean)
+            commit()
         }
     }
 }

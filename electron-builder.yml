@@ -25,8 +25,8 @@ linux:
   category: Network
   icon: resources/brand/icon.png
   executableName: mesh-vpn
-  synopsis: Free edge relays with one clean client for every screen
-  description: Mesh VPN routes your traffic through your own free Cloudflare edge relays with smart failover.
+  synopsis: Free Aether WARP and edge relays in one clean client for every screen
+  description: Mesh VPN includes free built-in Aether WARP plus your own free Cloudflare edge relays, with smart failover.
 win:
   target:
     - nsis

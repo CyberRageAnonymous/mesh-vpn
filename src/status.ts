@@ -17,13 +17,16 @@ export function connectionMeta(status: ConnectionStatus): { label: string; tone:
   }
 }
 
+// Fastest live relay only. The built-in WARP node has no health entry and
+// never wins this race — a missing kind counts as a normal relay.
 export function fastestOnlineNodeId(state: {
-  nodes: { id: string }[];
+  nodes: { id: string; kind?: string }[];
   health: Record<string, { status: string; latencyMs: number | null }>;
 }): string | null {
   let bestId: string | null = null;
   let bestMs = Infinity;
   for (const node of state.nodes) {
+    if (node.kind === "warp") continue;
     const h = state.health[node.id];
     if (h && h.status === "online" && h.latencyMs !== null && h.latencyMs < bestMs) {
       bestMs = h.latencyMs;
