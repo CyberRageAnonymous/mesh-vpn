@@ -8,8 +8,8 @@ It has the same calm Liquid Glass UI on desktop and Android. The app can test re
 
 ## What it does
 
-- Free built-in **Aether WARP** node: no account, no config, no relay needed. It runs the official `CluvexStudio/Aether` CLI (`v2.5.0`) locally and routes the tunnel through Cloudflare MASQUE.
-- Fast WARP path: the app skips Aether's interactive questions, keeps the WARP identity + last gateway cache between runs, uses `--quick-reconnect --turbo -4`, and boots Aether together with the local tunnel core so cached connects finish in a few seconds instead of re-registering and scanning every time.
+- Free built-in **Aether WARP** node: no account, no config, no relay, no extra helpers needed. It runs the official `CluvexStudio/Aether` CLI (`v2.5.0`) locally over the MASQUE carrier (gool: WireGuard inside MASQUE), dialing its hop through a public NAT64 so the exit IP is outside Iran. `--exit-loc !IR` refuses any tunnel that exits in Iran rather than leaking an IR exit.
+- Fast WARP path: the app skips Aether's interactive questions, keeps the WARP + gool identities and last gateway cache between runs, uses `--gool --turbo -4 --quick-reconnect --exit-loc !IR`, and boots Aether together with the local tunnel core so cached connects finish in a few seconds instead of re-registering and scanning every time. The first connect registers the gool identity once, and nested gool adds a little latency vs plain MASQUE for the foreign exit.
 - Runs a VLESS + WS + TLS relay on a Cloudflare Worker (`worker/`) for when you want your own edge.
 - Connects from desktop (Electron + sing-box) and Android (Xray-core via `libv2ray.aar` + `hev-socks5-tunnel.aar`). WARP is just another outbound behind the same TUN, kill switch, stats and logs.
 - Imports relays from a subscription URL, a `vless://` link, or manual entry.
@@ -39,7 +39,7 @@ npm run dev
 - `npm run build:ui` runs TypeScript checks and builds `dist/`.
 - `npm run test:desktop` runs the desktop unit tests.
 
-Aether keeps its WARP identity and last working gateway in `<dataDir>/aether/` (`warp-masque.toml` + `warp-masque-lastconn.toml`), so disconnects and app restarts keep the fast cached reconnect path.
+Aether keeps its WARP + gool identities and last working gateway in `<dataDir>/aether/` (`warp-masque.toml`, `warp-masque-lastconn.toml`, `warp-masque-gool.toml`), so disconnects and app restarts keep the fast cached reconnect path.
 
 Desktop packaging (output goes to `release/`):
 
@@ -92,7 +92,7 @@ The APK lands at `android/app/build/outputs/apk/debug/app-debug.apk`.
 Notes:
 
 - `npm run fetch:aether:android` drops the pinned Aether `v2.5.0` binary into `android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaether.so` with its licenses in `assets/aether/LICENSES/`. CI runs this automatically. The binaries are gitignored, so a fresh local checkout needs the fetch step first. It adds roughly 60 MB to the debug APK because native libs are kept uncompressed for sideloading.
-- On Android, Aether runs from `nativeLibraryDir` as `libaether.so`, serves a local SOCKS5 port, and Xray's `proxy` outbound points at it. Identity + last gateway live in the app's private `files/aether/` folder.
+- On Android, Aether runs from `nativeLibraryDir` as `libaether.so` with the same gool / `!IR` flags, serves a local SOCKS5 port only when the exit is outside Iran, and Xray's `proxy` outbound points at it. The three state files (`warp-masque.toml`, `warp-masque-lastconn.toml`, `warp-masque-gool.toml`) live in the app's private `files/aether/` folder.
 - `npm run sync:android` copies `dist/` into `android/app/src/main/assets/www/` (the WebView loads the same UI bundle).
 - Android uses a `VpnService`-based tunnel. The first connect asks for VPN permission. You need an emulator or a physical device. The Aether path execs the bundled native binary, so test that on your device before relying on it.
 - The engine is Xray-core (`libv2ray.aar`) plus `hev-socks5-tunnel.aar` in `android/app/libs/`.

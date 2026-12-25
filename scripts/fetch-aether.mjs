@@ -208,6 +208,25 @@ async function expectedSha(archive) {
   return sha;
 }
 
+function extractArchive(archivePath, extractDir) {
+  let result;
+  if (archivePath.toLowerCase().endsWith(".zip") && process.platform === "win32") {
+    // The Windows runner tar choked on this zip and handed back junk, so I
+    // let PowerShell unpack it instead of guessing which tar is on PATH.
+    const quote = (value) => value.replace(/'/g, "''");
+    const command = `Expand-Archive -LiteralPath '${quote(archivePath)}' -DestinationPath '${quote(extractDir)}' -Force`;
+    result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8", timeout: 150_000 });
+  } else if (archivePath.toLowerCase().endsWith(".zip")) {
+    result = spawnSync("unzip", ["-q", "-o", archivePath, "-d", extractDir], { encoding: "utf8", timeout: 120_000 });
+  } else {
+    result = spawnSync("tar", ["-xf", archivePath, "-C", extractDir], { encoding: "utf8", timeout: 120_000 });
+  }
+  if (result.error) throw new Error(`Could not extract ${path.basename(archivePath)}: ${result.error.message}`);
+  if (result.status !== 0) {
+    throw new Error(`Could not extract ${path.basename(archivePath)}: ${(result.stderr || result.stdout || `exit ${result.status}`).trim()}`);
+  }
+}
+
 function sameTarget(platform, arch) {
   return !process.env.TARGET_OS && !process.env.TARGET_ARCH && platform === process.platform && arch === process.arch;
 }
@@ -247,16 +266,12 @@ async function fetchOne(target, { force, runnable, platform, arch }) {
 
     const extractDir = path.join(temp, "extract");
     mkdirSync(extractDir, { recursive: true });
-    // bsdtar on Windows and tar on Linux/macOS both read zip and tar.gz.
-    const extracted = spawnSync("tar", ["-xf", archivePath, "-C", extractDir], { encoding: "utf8", timeout: 120_000 });
-    if (extracted.status !== 0) {
-      throw new Error(`Could not extract ${target.archive}: ${(extracted.stderr || extracted.stdout || "").trim()}`);
-    }
+    extractArchive(archivePath, extractDir);
     const found = findBinary(extractDir, target.binary);
     if (!found) throw new Error(`Archive ${target.archive} did not contain ${target.binary}`);
     const binaryBytes = readFileSync(found);
     if (!validHeader(binaryBytes, target.kind)) {
-      throw new Error(`${target.binary} from ${target.archive} is not a recognised executable.`);
+      throw new Error(`${target.binary} from ${target.archive} is not a recognised executable (header ${headerHex(binaryBytes)}).`);
     }
     mkdirSync(path.dirname(target.dest), { recursive: true });
     copyFileSync(found, target.dest);

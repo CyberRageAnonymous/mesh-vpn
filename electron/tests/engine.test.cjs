@@ -188,10 +188,12 @@ test("WARP config routes through Aether SOCKS5 and passes sing-box check for TUN
 test("Aether args, paths and WARP timeout match the contract", () => {
   const args = buildAetherArgs({ port: 19876, configPath: "/tmp/mesh/aether/warp-masque.toml" });
   assert.deepEqual(args, [
-    "--masque",
+    "--gool",
     "--turbo",
     "-4",
     "--quick-reconnect",
+    "--exit-loc",
+    "!IR",
     "--bind",
     "127.0.0.1:19876",
     "--masque-config",
@@ -207,6 +209,7 @@ test("Aether args, paths and WARP timeout match the contract", () => {
 
 test("parses colo from Aether logs and redacts captured tails", () => {
   assert.equal(parseColo("[info] connected via FRA (warp)"), "FRA");
+  assert.equal(parseColo("[info] gool exit: 104.28.192.66, GB via LHR, 505ms to cloudflare, warp on"), "LHR");
   assert.equal(parseColo("[info] connected via fra"), null);
   assert.equal(parseColo("no exit location"), null);
 

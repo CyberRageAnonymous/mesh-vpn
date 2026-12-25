@@ -1,5 +1,7 @@
 // Aether WARP CLI helper. The pinned v2.5.0 binary speaks MASQUE to Cloudflare
 // WARP and exposes a local SOCKS5 listener that sing-box routes through.
+// I run it in gool mode (WireGuard inside MASQUE via a public NAT64) so the
+// exit address lands outside Iran, and refuse any tunnel that still exits IR.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -38,10 +40,12 @@ function buildAetherArgs({ port, configPath } = {}) {
   }
   if (!configPath) throw new Error("Aether needs a MASQUE config path.");
   return [
-    "--masque",
+    "--gool",
     "--turbo",
     "-4",
     "--quick-reconnect",
+    "--exit-loc",
+    "!IR",
     "--bind",
     `127.0.0.1:${socksPort}`,
     "--masque-config",

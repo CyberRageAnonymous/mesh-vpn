@@ -533,10 +533,14 @@ class MeshVpnService : VpnService() {
         val config = File(aetherDir, "warp-masque.toml")
         val proc = ProcessBuilder(
             binary.absolutePath,
-            "--masque",
+            // gool = WireGuard inside MASQUE through a foreign NAT64, so the
+            // exit IP is outside Iran instead of tagging the session as IR.
+            "--gool",
             "--turbo",
             "-4",
             "--quick-reconnect",
+            "--exit-loc",
+            "!IR",
             "--bind",
             "127.0.0.1:$port",
             "--masque-config",

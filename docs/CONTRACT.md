@@ -175,21 +175,32 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 - The Aether engine is the official `CluvexStudio/Aether` CLI pinned to `v2.5.0`, fetched
   by `scripts/fetch-aether.mjs` into `resources/bin/aether[.exe]` for desktop and
   `android/app/src/main/jniLibs/<abi>/libaether.so` for Android. It is free, needs no
-  account or config, and speaks MASQUE to Cloudflare WARP.
+  account or config, and uses the MASQUE carrier (gool: WireGuard inside MASQUE) to reach
+  Cloudflare WARP. Plain MASQUE/WARP from Iran exits in Iran because WARP tags the session
+  with the country of the address that opened it, so gool dials its WireGuard hop through
+  a public NAT64 in NL/GB/FI/US and the exit IP lands outside Iran. Nested gool adds a
+  little latency vs plain single MASQUE, but gives a foreign exit. No extra helper binary
+  is needed.
 - Hosts run Aether as a local SOCKS5-only upstream, then route the existing tunnel core
   through it: desktop sing-box outbound `socks` -> `127.0.0.1:<aetherPort>`, Android
   Xray-core outbound `socks` -> the same loopback port behind hev-socks5-tunnel. Keep
   DNS interception, kill switch, stats and traffic accounting in the local core.
-- Aether invocation (non-interactive): `--masque --turbo -4 --quick-reconnect --bind
-  127.0.0.1:<aetherPort> --masque-config <dataDir>/aether/warp-masque.toml --log-level
-  info`. Keep `warp-masque.toml` and Aether's `warp-masque-lastconn.toml` between runs
-  so later connects reuse the identity + cached gateway instead of registering/scanning
-  again. Start Aether and the local core together to overlap boot time. Wait for the
-  Aether SOCKS port and the core Clash API/process to be ready before reporting connected
-  (up to 60s for a first scan). On stop kill Aether and keep the identity files.
+- Aether invocation (non-interactive): `--gool --turbo -4 --quick-reconnect --exit-loc !IR
+  --bind 127.0.0.1:<aetherPort> --masque-config <dataDir>/aether/warp-masque.toml
+  --log-level info`. `--exit-loc !IR` refuses any tunnel whose exit country is IR (checked
+  before SOCKS opens and every 60s), so no foreign exit means no SOCKS listener rather than
+  an IR exit leak. `--quick-reconnect` still reuses the cached MASQUE gateway. Keep
+  `warp-masque.toml`, Aether's `warp-masque-lastconn.toml`, and `warp-masque-gool.toml`
+  (the gool WireGuard identity) between runs so later connects load the saved identities
+  and cached gateway instead of registering/scanning again; the first connect registers
+  the gool identity once. Start Aether and the local core together to overlap boot time.
+  Wait for the Aether SOCKS port and the core Clash API/process to be ready before
+  reporting connected (up to 60s for a first scan). On stop kill Aether and keep the
+  identity files.
 - If Aether exits or its SOCKS listener disappears while live, treat it as an engine drop
   and follow the failover rules below. Parse `via <COLO>` from Aether's exit-location log
-  line and set `traffic.colo` while WARP is live when available.
+  line (`gool exit: <ip>, <CC> via <COLO>` matches our regex) and set `traffic.colo` while
+  WARP is live when available.
 - A missing Aether binary is a normal connect error, never a crash.
 
 ## Relay behavior (both hosts)
@@ -224,9 +235,11 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     its local SOCKS5 port (random free loopback port); `MESH_PROXY_ONLY=1` also works
     with WARP.
   - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`. WARP
-    runs `libaether.so` from `applicationInfo.nativeLibraryDir` and points the Xray
-    `proxy` outbound at its loopback SOCKS5 port. Config lives in
-    `<filesDir>/aether/warp-masque.toml`.
+    runs `libaether.so` from `applicationInfo.nativeLibraryDir` with the same flags
+    (`--gool --turbo -4 --quick-reconnect --exit-loc !IR --bind
+    127.0.0.1:<aetherPort> --masque-config <filesDir>/aether/warp-masque.toml
+    --log-level info`) and points the Xray `proxy` outbound at its loopback SOCKS5 port.
+    Config and identities live in `<filesDir>/aether/`.
   - `engine.note` is `"Aether WARP (free WARP)"` while connected through WARP (plus
     `" · local proxy"` on desktop proxy-only), otherwise null or the existing proxy note.
 - Never log UUIDs, full subscription URLs, or tokens. Diagnostics redact them. Also
@@ -256,9 +269,9 @@ Subscription is served from `/sub`; the WS endpoint path is `/mesh` by default.
   Aether SOCKS5 `127.0.0.1:<random free port>`.
 - Android local SOCKS port: random free loopback port, passed into the Xray config;
   Aether SOCKS5 gets its own random free loopback port.
-- Aether state lives in `<dataDir>/aether/` on desktop (`warp-masque.toml` +
-  `warp-masque-lastconn.toml`) and `<filesDir>/aether/` on Android. Never delete these on
-  disconnect.
+- Aether state lives in `<dataDir>/aether/` on desktop (`warp-masque.toml`,
+  `warp-masque-lastconn.toml`, `warp-masque-gool.toml`) and `<filesDir>/aether/` on
+  Android (same three files). Never delete these on disconnect.
 - Aether licenses ship beside the binary (`resources/bin/aether-LICENSES/` on desktop,
   `assets/aether/LICENSES/` on Android).
 - UI entry: `dist/index.html` (Vite `base: "./"`), copied to

@@ -6,7 +6,7 @@ First public cut of Mesh VPN.
 
 What shipped:
 
-- Built-in free Aether WARP node: no account, link, or setup needed. It uses the pinned `CluvexStudio/Aether` v2.5.0 engine (MASQUE to Cloudflare WARP) behind the same local tunnel core, with the identity and last good gateway kept between runs for fast reconnects.
+- Built-in free Aether WARP node: no account, link, or setup needed. It uses the pinned `CluvexStudio/Aether` v2.5.0 engine over the MASQUE carrier (gool: WireGuard inside MASQUE via NAT64) behind the same local tunnel core, so WARP exits outside Iran and `--exit-loc !IR` refuses any IR exit. The WARP + gool identities and last good gateway are kept between runs for fast reconnects.
 - Smart Route now picks the fastest live relay if you have one, and falls back to Aether WARP otherwise. Auto failover moves between relays and WARP in both directions.
 - Desktop app (Electron + sing-box + bundled Aether) with a calmer, lighter Liquid Glass UI.
 - Android app (WebView UI + VpnService tunnel using `libv2ray.aar`, `hev-socks5-tunnel.aar`, and the bundled Aether binary).

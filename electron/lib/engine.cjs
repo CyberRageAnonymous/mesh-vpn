@@ -498,8 +498,9 @@ class Engine {
     this.aetherLogBuffer = "";
     this.aetherLineBuffer = "";
     this.colo = null;
-    // Only the generated sing-box config is removed; warp-masque.toml and
-    // warp-masque-lastconn.toml stay so Aether reuses its WARP identity.
+    // Only the generated sing-box config is removed; warp-masque.toml,
+    // warp-masque-lastconn.toml and warp-masque-gool.toml stay so Aether
+    // reuses the WARP identities and cached gateway.
     if (this.configPath) {
       fs.rmSync(this.configPath, { force: true });
       this.configPath = null;

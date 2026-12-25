@@ -374,9 +374,9 @@ export function MeshScreen({
       <aside className="glass note-card rise" style={{ "--d": 5 } as CSSProperties}>
         <Info size={18} strokeWidth={2.1} aria-hidden="true" style={{ color: "var(--cyan)", flex: "none", marginTop: 1 }} />
         <p className="note-text">
-          Free Aether WARP runs over Cloudflare MASQUE via Aether, no account needed. My edge
-          relays carry TCP over WebSocket, so UDP falls back to TCP on a relay — calls and
-          games still work, just with a little extra patience.
+          Free Aether WARP exits outside Iran through Aether's gool mode (WireGuard inside
+          MASQUE), no account needed. My edge relays carry TCP over WebSocket, so UDP falls
+          back to TCP on a relay — calls and games still work, just with a little extra patience.
         </p>
       </aside>
     </div>
