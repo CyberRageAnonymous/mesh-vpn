@@ -1,0 +1,51 @@
+appId: com.cyberrage.meshvpn
+productName: Mesh VPN
+copyright: Copyright © 2026 CyberRage
+artifactName: MeshVPN-${version}-${os}-${arch}.${ext}
+directories:
+  output: release
+files:
+  - dist/**
+  - electron/**
+  - package.json
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - "**/*"
+  - from: resources/default-nodes.json
+    to: default-nodes.json
+asar: true
+npmRebuild: false
+publish: null
+linux:
+  target:
+    - AppImage
+    - tar.gz
+  category: Network
+  icon: resources/brand/icon.png
+  executableName: mesh-vpn
+  synopsis: Free edge relays with one clean client for every screen
+  description: Mesh VPN routes your traffic through your own free Cloudflare edge relays with smart failover.
+win:
+  target:
+    - nsis
+  icon: resources/brand/icon.png
+  artifactName: MeshVPN-${version}-windows-${arch}-setup.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: Mesh VPN
+mac:
+  target:
+    - dmg
+    - zip
+  category: public.app-category.utilities
+  icon: resources/brand/icon.png
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  identity: null
+dmg:
+  title: Mesh VPN

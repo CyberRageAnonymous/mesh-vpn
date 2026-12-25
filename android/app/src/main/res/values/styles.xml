@@ -1,0 +1,13 @@
+<resources>
+    <style name="Theme.Mesh" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/mesh_bg</item>
+        <item name="android:colorBackground">@color/mesh_bg</item>
+        <item name="android:statusBarColor">@color/mesh_bg</item>
+        <item name="android:navigationBarColor">@color/mesh_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">@color/mesh_accent</item>
+        <item name="android:colorPrimary">@color/mesh_bg</item>
+        <item name="android:colorPrimaryDark">@color/mesh_bg</item>
+    </style>
+</resources>

@@ -1,0 +1,234 @@
+package com.cyberrage.meshvpn
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+// User-facing failure: the message is safe to show as-is.
+class MeshException(message: String) : Exception(message)
+
+// Plain data holders that match the state shape in docs/CONTRACT.md.
+// I keep them separate from the controller so serialization is easy to
+// audit in one place.
+
+data class MeshNode(
+    val id: String,
+    val name: String,
+    val address: String,
+    val port: Int,
+    val uuid: String,
+    val path: String,
+    val host: String,
+    val sni: String,
+    val fingerprint: String,
+    val source: String,
+    val subscriptionId: String?,
+    val createdAt: Long,
+) {
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+        out.put("id", id)
+        out.put("name", name)
+        out.put("address", address)
+        out.put("port", port)
+        out.put("uuid", uuid)
+        out.put("path", path)
+        out.put("host", host)
+        out.put("sni", sni)
+        out.put("fingerprint", fingerprint)
+        out.put("source", source)
+        if (subscriptionId != null) out.put("subscriptionId", subscriptionId)
+        out.put("createdAt", createdAt)
+        return out
+    }
+}
+
+data class NodeHealth(
+    val nodeId: String,
+    val status: String,
+    val latencyMs: Long?,
+    val colo: String?,
+    val lastChecked: Long?,
+    val error: String?,
+) {
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+        out.put("nodeId", nodeId)
+        out.put("status", status)
+        out.put("latencyMs", latencyMs ?: JSONObject.NULL)
+        out.put("colo", colo ?: JSONObject.NULL)
+        out.put("lastChecked", lastChecked ?: JSONObject.NULL)
+        out.put("error", error ?: JSONObject.NULL)
+        return out
+    }
+
+    companion object {
+        fun unknown(nodeId: String) = NodeHealth(nodeId, "unknown", null, null, null, null)
+    }
+}
+
+data class Settings(
+    val theme: String = "system",
+    val autoConnect: Boolean = false,
+    val smartRoute: Boolean = true,
+    val autoFailover: Boolean = true,
+    val killSwitch: Boolean = true,
+    val dns: String = "cloudflare",
+) {
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+        out.put("theme", theme)
+        out.put("autoConnect", autoConnect)
+        out.put("smartRoute", smartRoute)
+        out.put("autoFailover", autoFailover)
+        out.put("killSwitch", killSwitch)
+        out.put("dns", dns)
+        return out
+    }
+}
+
+data class TrafficStats(
+    val status: String = "disconnected",
+    val activeNodeId: String? = null,
+    val connectedAt: Long? = null,
+    val upBps: Long = 0,
+    val downBps: Long = 0,
+    val sessionUp: Long = 0,
+    val sessionDown: Long = 0,
+    val totalUp: Long = 0,
+    val totalDown: Long = 0,
+    val error: String? = null,
+    val colo: String? = null,
+) {
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+        out.put("status", status)
+        out.put("activeNodeId", activeNodeId ?: JSONObject.NULL)
+        out.put("connectedAt", connectedAt ?: JSONObject.NULL)
+        out.put("upBps", upBps)
+        out.put("downBps", downBps)
+        out.put("sessionUp", sessionUp)
+        out.put("sessionDown", sessionDown)
+        out.put("totalUp", totalUp)
+        out.put("totalDown", totalDown)
+        out.put("error", error ?: JSONObject.NULL)
+        out.put("colo", colo ?: JSONObject.NULL)
+        return out
+    }
+}
+
+data class LogEntry(
+    val id: String,
+    val ts: Long,
+    val level: String,
+    val message: String,
+) {
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+        out.put("id", id)
+        out.put("ts", ts)
+        out.put("level", level)
+        out.put("message", message)
+        return out
+    }
+}
+
+data class Subscription(
+    val id: String,
+    val name: String,
+    val url: String,
+    val lastUpdated: Long?,
+    val error: String?,
+) {
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+        out.put("id", id)
+        out.put("name", name)
+        out.put("url", url)
+        out.put("lastUpdated", lastUpdated ?: JSONObject.NULL)
+        out.put("error", error ?: JSONObject.NULL)
+        return out
+    }
+}
+
+data class EngineInfo(
+    val mode: String = "tun",
+    val ready: Boolean = false,
+    val note: String? = null,
+) {
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+        out.put("mode", mode)
+        out.put("ready", ready)
+        out.put("note", note ?: JSONObject.NULL)
+        return out
+    }
+}
+
+class MeshState {
+    var version: String = "0.1.0"
+    var platform: String = "android"
+    var status: String = "disconnected"
+    var nodes: MutableList<MeshNode> = mutableListOf()
+    var health: MutableMap<String, NodeHealth> = linkedMapOf()
+    var activeNodeId: String? = null
+    var settings: Settings = Settings()
+    var traffic: TrafficStats = TrafficStats()
+    var subscriptions: MutableList<Subscription> = mutableListOf()
+    var logs: MutableList<LogEntry> = mutableListOf()
+    var engine: EngineInfo = EngineInfo()
+
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+        out.put("version", version)
+        out.put("platform", platform)
+        out.put("status", status)
+        val nodeArray = JSONArray()
+        for (node in nodes) nodeArray.put(node.toJson())
+        out.put("nodes", nodeArray)
+        val healthObj = JSONObject()
+        for ((id, entry) in health) healthObj.put(id, entry.toJson())
+        out.put("health", healthObj)
+        out.put("activeNodeId", activeNodeId ?: JSONObject.NULL)
+        out.put("settings", settings.toJson())
+        out.put("traffic", traffic.toJson())
+        val subArray = JSONArray()
+        for (sub in subscriptions) subArray.put(sub.toJson())
+        out.put("subscriptions", subArray)
+        val logArray = JSONArray()
+        for (entry in logs) logArray.put(entry.toJson())
+        out.put("logs", logArray)
+        out.put("engine", engine.toJson())
+        return out
+    }
+}
+
+// Small JSON helpers so nullable contract fields come out as explicit nulls
+// instead of disappearing from the object.
+
+internal fun JSONObject.putNullable(key: String, value: Any?): JSONObject =
+    put(key, value ?: JSONObject.NULL)
+
+internal fun JSONObject.stringOrNull(key: String): String? {
+    if (!has(key) || isNull(key)) return null
+    return optString(key).takeIf { it.isNotEmpty() } ?: optString(key)
+}
+
+internal fun JSONObject.longOrNull(key: String): Long? {
+    if (!has(key) || isNull(key)) return null
+    val value = opt(key)
+    return when (value) {
+        is Number -> value.toLong()
+        is String -> value.toLongOrNull()
+        else -> null
+    }
+}
+
+internal fun JSONObject.intOrNull(key: String): Int? {
+    if (!has(key) || isNull(key)) return null
+    val value = opt(key)
+    return when (value) {
+        is Number -> value.toInt()
+        is String -> value.toIntOrNull()
+        else -> null
+    }
+}

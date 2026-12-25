@@ -1,0 +1,182 @@
+import { useEffect, useState, type CSSProperties } from "react";
+import { ArrowDown, ArrowUp, ChevronRight, Gauge, Plus, Terminal } from "lucide-react";
+import type { MeshState } from "../types";
+import type { MeshActions } from "../hooks/useMesh";
+import { LogoMark } from "../components/Logo";
+import { ConnectOrb } from "../components/Orb";
+import { PathVisual } from "../components/PathVisual";
+import { connectionMeta, fastestOnlineNodeId } from "../status";
+import { formatPing, formatSpeed } from "../format";
+
+export function HomeScreen({
+  state,
+  actions,
+  onOpenLogs,
+  onOpenAdd,
+  onGoMesh,
+}: {
+  state: MeshState;
+  actions: MeshActions;
+  onOpenLogs: () => void;
+  onOpenAdd: () => void;
+  onGoMesh: () => void;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  const isConnected = state.status === "connected";
+  const isBusyStatus = state.status === "connecting" || state.status === "disconnecting";
+  const hasNodes = state.nodes.length > 0;
+
+  // Ticking clock only matters while connected (uptime countdown).
+  useEffect(() => {
+    if (!isConnected) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [isConnected]);
+
+  const meta = connectionMeta(state.status);
+  const smart = state.settings.smartRoute;
+
+  const liveNodeId = state.traffic.activeNodeId ?? state.activeNodeId;
+  const fastestId = fastestOnlineNodeId(state);
+  const displayNodeId = liveNodeId ?? fastestId ?? state.nodes[0]?.id ?? null;
+  const displayNode = state.nodes.find((n) => n.id === displayNodeId) ?? null;
+  const pingNodeId = state.traffic.activeNodeId ?? (smart ? fastestId : state.activeNodeId) ?? displayNodeId;
+  const ping = pingNodeId ? (state.health[pingNodeId]?.latencyMs ?? null) : null;
+  const colo = state.traffic.colo ?? (displayNode ? state.health[displayNode.id]?.colo : null) ?? null;
+
+  const orbDisabled = state.status === "disconnecting" || actions.isPending("disconnect");
+  const handleOrbPress = () => {
+    if (!hasNodes) {
+      onOpenAdd();
+      return;
+    }
+    void actions.togglePower();
+  };
+
+  const orbHelper = !hasNodes ? "Add a relay to get started" : meta.helper;
+  const orbRoute = hasNodes
+    ? displayNode
+      ? smart
+        ? `${displayNode.name} · via smart route`
+        : displayNode.name
+      : "No relay selected"
+    : "Paste a link or import a subscription";
+
+  return (
+    <div className="page">
+      {/* Brand row. The empty right side is on purpose — native window
+          controls live there on desktop. */}
+      <header className="top-row rise" style={{ "--d": 0 } as CSSProperties}>
+        <div className="brand-cluster">
+          <LogoMark size={46} />
+          <div>
+            <div className="brand-name">
+              MESH <span className="brand-accent">VPN</span>
+            </div>
+            <div className="brand-sub">Edge Network</div>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onOpenLogs}
+          aria-label="Open logs"
+        >
+          <Terminal size={19} strokeWidth={2} />
+          {isConnected || isBusyStatus ? <span className="live-dot" aria-hidden="true" /> : null}
+        </button>
+      </header>
+
+      <div className="orb-zone rise" style={{ "--d": 1 } as CSSProperties}>
+        <div className={`status-pill ${meta.tone}`} role="status" aria-live="polite">
+          <span className="pill-dot" aria-hidden="true" />
+          <span>{meta.label}</span>
+        </div>
+
+        <ConnectOrb status={state.status} disabled={orbDisabled} onPress={handleOrbPress} />
+
+        <div>
+          <div className="orb-helper">{orbHelper}</div>
+          <div className="orb-route">{orbRoute}</div>
+        </div>
+
+        {state.status === "error" && state.traffic.error ? (
+          <p className="orb-error" role="alert">{state.traffic.error}</p>
+        ) : null}
+      </div>
+
+      {hasNodes ? (
+        <button
+          type="button"
+          className="glass sheen route-card rise"
+          style={{ "--d": 2 } as CSSProperties}
+          onClick={onGoMesh}
+          aria-label={`Relay: ${displayNode?.name ?? "Fastest live relay"}. Open the Mesh tab`}
+        >
+          <span className="route-main">
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <span className="section-label">{smart ? "Smart route" : "Selected relay"}</span>
+              {smart ? <span className="chip chip-auto">Auto</span> : null}
+            </span>
+            <span className="route-name" style={{ display: "block" }}>
+              {displayNode?.name ?? "Fastest live relay"}
+            </span>
+            <span className="route-sub" style={{ display: "block" }}>
+              VLESS · WebSocket · TLS{colo ? ` · ${colo}` : ""}
+            </span>
+          </span>
+          <span className="route-side">
+            <span className="ping-badge tnum">{formatPing(ping)}</span>
+            <ChevronRight size={18} aria-hidden="true" />
+          </span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="glass sheen route-card rise"
+          style={{ "--d": 2 } as CSSProperties}
+          onClick={onOpenAdd}
+          aria-label="Add your first relay"
+        >
+          <span className="route-main">
+            <span className="section-label">Get started</span>
+            <span className="route-name" style={{ display: "block" }}>Add your first relay</span>
+            <span className="route-sub" style={{ display: "block" }}>
+              Paste a link, import a subscription, or add one by hand.
+            </span>
+          </span>
+          <span className="route-side">
+            <span className="chip chip-auto">
+              <Plus size={13} strokeWidth={2.6} aria-hidden="true" /> Add
+            </span>
+            <ChevronRight size={18} aria-hidden="true" />
+          </span>
+        </button>
+      )}
+
+      <section className="glass stats-strip rise" style={{ "--d": 3 } as CSSProperties} aria-label="Live traffic">
+        <div className="stat-cell">
+          <span className="stat-label">
+            <ArrowDown className="ic-down" size={13} strokeWidth={2.6} aria-hidden="true" /> Down
+          </span>
+          <span className="stat-value tnum">{formatSpeed(state.traffic.downBps)}</span>
+        </div>
+        <div className="stat-cell">
+          <span className="stat-label">
+            <ArrowUp className="ic-up" size={13} strokeWidth={2.6} aria-hidden="true" /> Up
+          </span>
+          <span className="stat-value tnum">{formatSpeed(state.traffic.upBps)}</span>
+        </div>
+        <div className="stat-cell">
+          <span className="stat-label">
+            <Gauge className="ic-ping" size={13} strokeWidth={2.4} aria-hidden="true" /> Ping
+          </span>
+          <span className="stat-value tnum">{formatPing(ping)}</span>
+        </div>
+      </section>
+
+      <PathVisual state={state} now={now} />
+    </div>
+  );
+}

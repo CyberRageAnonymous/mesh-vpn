@@ -1,0 +1,7 @@
+<resources>
+    <color name="mesh_bg">#05070F</color>
+    <color name="mesh_glass">#141A24</color>
+    <color name="mesh_accent">#D8B25A</color>
+    <color name="mesh_accent_dark">#A8893F</color>
+    <color name="mesh_text">#F2F4F8</color>
+</resources>

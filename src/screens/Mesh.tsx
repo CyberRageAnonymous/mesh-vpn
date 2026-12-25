@@ -1,0 +1,307 @@
+import { useState, type CSSProperties } from "react";
+import {
+  Check,
+  Gauge,
+  Info,
+  LoaderCircle,
+  Plus,
+  RefreshCw,
+  Route,
+  Rss,
+  Trash2,
+  Waypoints,
+  X,
+} from "lucide-react";
+import type { MeshNode, MeshState, NodeHealth } from "../types";
+import type { MeshActions } from "../hooks/useMesh";
+import { Switch } from "../components/Controls";
+import { formatPing, nodeHue, nodeInitials, timeAgo } from "../format";
+import type { AddKind } from "../types";
+
+function nodeStatusText(health: NodeHealth | undefined): string {
+  if (!health || health.status === "unknown") return "Not tested";
+  if (health.status === "checking") return "Checking…";
+  if (health.status === "offline") return "Offline";
+  const parts = ["Online"];
+  if (health.latencyMs !== null) parts.push(formatPing(health.latencyMs));
+  if (health.colo) parts.push(health.colo);
+  return parts.join(" · ");
+}
+
+function RelayCard({
+  node,
+  health,
+  selected,
+  live,
+  confirming,
+  removing,
+  onSelect,
+  onAskRemove,
+  onCancelRemove,
+  onConfirmRemove,
+}: {
+  node: MeshNode;
+  health: NodeHealth | undefined;
+  selected: boolean;
+  live: boolean;
+  confirming: boolean;
+  removing: boolean;
+  onSelect: () => void;
+  onAskRemove: () => void;
+  onCancelRemove: () => void;
+  onConfirmRemove: () => void;
+}) {
+  const hue = nodeHue(node.id + node.name);
+  const status = health?.status ?? "unknown";
+  const dotClass =
+    status === "online" ? "on" : status === "offline" ? "off" : status === "checking" ? "checking" : "";
+
+  return (
+    <article className={`glass node-card${selected ? " is-selected" : ""}`}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <button
+          type="button"
+          className="node-main"
+          onClick={onSelect}
+          aria-pressed={selected}
+          aria-label={selected ? `${node.name} is selected` : `Select ${node.name}`}
+          style={{ flex: 1 }}
+        >
+          <span
+            className="node-orb"
+            aria-hidden="true"
+            style={{
+              background: `linear-gradient(140deg, hsl(${hue} 88% 64%), hsl(${(hue + 48) % 360} 82% 52%))`,
+            }}
+          >
+            {nodeInitials(node.name)}
+          </span>
+          <span className="node-text">
+            <span className="node-name">
+              {node.name}
+              {live ? <span className="live-badge">LIVE</span> : null}
+            </span>
+            <span className="node-addr" style={{ display: "block" }} title={node.address}>
+              {node.address}:{node.port}
+            </span>
+            <span className="node-status">
+              <span className={`status-dot ${dotClass}`} aria-hidden="true" />
+              {nodeStatusText(health)}
+            </span>
+          </span>
+          {selected ? (
+            <span className="node-check" aria-hidden="true">
+              <Check size={14} strokeWidth={3} />
+            </span>
+          ) : null}
+        </button>
+      </div>
+
+      <div className="node-foot">
+        <span className="proto-chip">VLESS</span>
+        <span className="proto-chip">WSS</span>
+        <span className="proto-chip">TLS</span>
+        {confirming ? (
+          <span className="node-confirm">
+            Remove?
+            <button type="button" className="mini-btn mini-btn-danger" onClick={onConfirmRemove} disabled={removing} aria-label={`Remove ${node.name}`}>
+              {removing ? <LoaderCircle className="spin" size={14} /> : null} Yes
+            </button>
+            <button type="button" className="mini-btn" onClick={onCancelRemove} aria-label="Keep this relay">
+              <X size={14} strokeWidth={2.6} aria-hidden="true" /> No
+            </button>
+          </span>
+        ) : (
+          <button
+            type="button"
+            className="node-remove"
+            onClick={onAskRemove}
+            aria-label={`Remove ${node.name}`}
+          >
+            <Trash2 size={16} strokeWidth={2} />
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+
+export function MeshScreen({
+  state,
+  actions,
+  onOpenAdd,
+}: {
+  state: MeshState;
+  actions: MeshActions;
+  onOpenAdd: (kind: AddKind) => void;
+}) {
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+
+  const onlineCount = state.nodes.filter((n) => state.health[n.id]?.status === "online").length;
+  const anyChecking = state.nodes.some((n) => state.health[n.id]?.status === "checking");
+  const testing = actions.isPending("testNodes") || anyChecking;
+  const refreshing = actions.isPending("refreshSubscriptions");
+  const updating = actions.isPending("updateSettings");
+  const now = Date.now();
+
+  const handleSelect = (nodeId: string) => {
+    void actions.selectNode(nodeId);
+  };
+
+  const handleRemove = async (nodeId: string, name: string) => {
+    const ok = await actions.removeNode(nodeId);
+    if (ok) {
+      setConfirmingId(null);
+      actions.pushToast(`Removed ${name}`, "success");
+    }
+  };
+
+  return (
+    <div className="page">
+      <header className="rise" style={{ "--d": 0 } as CSSProperties}>
+        <h1 className="page-title">Mesh Network</h1>
+        <p className="page-sub tnum">
+          {state.nodes.length} relay{state.nodes.length === 1 ? "" : "s"} · {onlineCount} online
+        </p>
+      </header>
+
+      <section className="glass sheen smart-card rise" style={{ "--d": 1 } as CSSProperties} aria-label="Smart Route">
+        <div className="smart-head">
+          <div className="smart-icon" aria-hidden="true">
+            <Route size={22} strokeWidth={2.1} />
+          </div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div className="smart-title">Smart Route</div>
+            <p className="smart-copy">
+              Picks the fastest live relay and switches automatically when one drops.
+            </p>
+          </div>
+          <Switch
+            checked={state.settings.smartRoute}
+            disabled={updating}
+            label="Smart Route"
+            onChange={(v) => void actions.updateSettings({ smartRoute: v })}
+          />
+        </div>
+        <div className="failover-row">
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div className="setting-name" style={{ fontSize: 14 }}>Auto Failover</div>
+            <div className="setting-desc">If the live relay dies, move to the next fastest one.</div>
+          </div>
+          <Switch
+            checked={state.settings.autoFailover}
+            disabled={updating}
+            label="Auto Failover"
+            onChange={(v) => void actions.updateSettings({ autoFailover: v })}
+          />
+        </div>
+      </section>
+
+      <div className="action-row rise" style={{ "--d": 2 } as CSSProperties}>
+        <button
+          type="button"
+          className="btn btn-glass grow"
+          onClick={() => void actions.testNodes()}
+          disabled={testing || state.nodes.length === 0}
+          aria-label="Test all relays"
+        >
+          {testing ? (
+            <LoaderCircle className="spin" size={18} aria-hidden="true" />
+          ) : (
+            <Gauge size={18} strokeWidth={2.1} aria-hidden="true" />
+          )}
+          {testing ? "Testing…" : "Test all"}
+        </button>
+        {state.subscriptions.length > 0 ? (
+          <button
+            type="button"
+            className="btn btn-glass"
+            onClick={() => void actions.refreshSubscriptions()}
+            disabled={refreshing}
+            aria-label="Refresh subscriptions"
+            style={{ paddingLeft: 14, paddingRight: 14 }}
+          >
+            <RefreshCw className={refreshing ? "spin" : undefined} size={18} strokeWidth={2.1} />
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="btn btn-primary grow"
+          onClick={() => onOpenAdd("link")}
+          aria-label="Add a relay"
+        >
+          <Plus size={18} strokeWidth={2.6} aria-hidden="true" /> Add relay
+        </button>
+      </div>
+
+      {state.nodes.length === 0 ? (
+        <section className="glass empty-card rise" style={{ "--d": 3 } as CSSProperties}>
+          <div className="path-orb" aria-hidden="true">
+            <Waypoints size={24} strokeWidth={1.9} />
+          </div>
+          <h2 className="empty-title">No relays yet</h2>
+          <p className="empty-copy">
+            Mesh needs at least one edge relay to carry your traffic. Add one from a link you
+            already have, import a subscription, or type the details in yourself.
+          </p>
+          <div className="empty-actions">
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenAdd("link")}>
+              Add relay
+            </button>
+            <button type="button" className="btn btn-glass btn-sm" onClick={() => onOpenAdd("subscription")}>
+              Import subscription
+            </button>
+          </div>
+        </section>
+      ) : (
+        <div className="node-list">
+          {state.nodes.map((node, i) => (
+            <div key={node.id} className="rise" style={{ "--d": 3 + i } as CSSProperties}>
+              <RelayCard
+                node={node}
+                health={state.health[node.id]}
+                selected={state.activeNodeId === node.id}
+                live={state.status === "connected" && state.traffic.activeNodeId === node.id}
+                confirming={confirmingId === node.id}
+                removing={actions.isPending("removeNode")}
+                onSelect={() => handleSelect(node.id)}
+                onAskRemove={() => setConfirmingId(node.id)}
+                onCancelRemove={() => setConfirmingId(null)}
+                onConfirmRemove={() => void handleRemove(node.id, node.name)}
+              />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {state.subscriptions.length > 0 ? (
+        <section className="rise" style={{ "--d": 4 } as CSSProperties} aria-label="Subscriptions">
+          <div className="section-label" style={{ marginBottom: 10 }}>Subscriptions</div>
+          <div className="node-list">
+            {state.subscriptions.map((sub) => (
+              <div key={sub.id} className="glass sub-row">
+                <span className="setting-icon tint-violet" style={{ width: 38, height: 38, borderRadius: 12 }} aria-hidden="true">
+                  <Rss size={17} strokeWidth={2.1} />
+                </span>
+                <div className="setting-text">
+                  <div className="setting-name" style={{ fontSize: 14 }}>{sub.name}</div>
+                  <div className="setting-desc">
+                    {sub.error ? sub.error : `Updated ${timeAgo(sub.lastUpdated, now)}`}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      <aside className="glass note-card rise" style={{ "--d": 5 } as CSSProperties}>
+        <Info size={18} strokeWidth={2.1} aria-hidden="true" style={{ color: "var(--cyan)", flex: "none", marginTop: 1 }} />
+        <p className="note-text">
+          Edge relays carry TCP over WebSocket. UDP falls back to TCP, so calls and games still
+          work — just with a little extra patience.
+        </p>
+      </aside>
+    </div>
+  );
+}

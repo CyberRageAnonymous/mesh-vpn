@@ -1,0 +1,116 @@
+// Shapes straight from docs/CONTRACT.md. Keep these in sync with the hosts.
+
+export type NodeStatus = "unknown" | "checking" | "online" | "offline";
+export type ConnectionStatus =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "disconnecting"
+  | "error";
+export type ThemeSetting = "system" | "dark" | "light";
+export type DnsSetting = "cloudflare" | "google";
+export type Platform = "android" | "linux" | "windows" | "macos" | "web";
+
+export interface MeshNode {
+  id: string;
+  name: string;
+  address: string;
+  port: number;
+  uuid: string;
+  path: string;
+  host: string;
+  sni: string;
+  fingerprint: string;
+  source: "builtin" | "subscription" | "manual";
+  subscriptionId?: string;
+  createdAt: number;
+}
+
+export interface NodeHealth {
+  nodeId: string;
+  status: NodeStatus;
+  latencyMs: number | null;
+  colo: string | null;
+  lastChecked: number | null;
+  error: string | null;
+}
+
+export interface Settings {
+  theme: ThemeSetting;
+  autoConnect: boolean;
+  smartRoute: boolean;
+  autoFailover: boolean;
+  killSwitch: boolean;
+  dns: DnsSetting;
+}
+
+export interface TrafficStats {
+  status: ConnectionStatus;
+  activeNodeId: string | null;
+  connectedAt: number | null;
+  upBps: number;
+  downBps: number;
+  sessionUp: number;
+  sessionDown: number;
+  totalUp: number;
+  totalDown: number;
+  error: string | null;
+  colo: string | null;
+}
+
+export interface LogEntry {
+  id: string;
+  ts: number;
+  level: "info" | "warn" | "error";
+  message: string;
+}
+
+export interface Subscription {
+  id: string;
+  name: string;
+  url: string;
+  lastUpdated: number | null;
+  error: string | null;
+}
+
+export interface MeshState {
+  version: string;
+  platform: Platform;
+  status: ConnectionStatus;
+  nodes: MeshNode[];
+  health: Record<string, NodeHealth>;
+  activeNodeId: string | null;
+  settings: Settings;
+  traffic: TrafficStats;
+  subscriptions: Subscription[];
+  logs: LogEntry[];
+  engine: { mode: "tun" | "proxy"; ready: boolean; note: string | null };
+}
+
+export interface ManualNodeInput {
+  name: string;
+  address: string;
+  port: number;
+  uuid: string;
+  path: string;
+  host?: string;
+  sni?: string;
+}
+
+export type AddNodesParams = {
+  kind: "auto" | "link" | "subscription" | "manual";
+  value?: string;
+  name?: string;
+  manual?: ManualNodeInput;
+};
+
+export type ToastTone = "info" | "success" | "error";
+
+export interface ToastItem {
+  id: string;
+  message: string;
+  tone: ToastTone;
+}
+
+export type TabId = "home" | "mesh" | "settings";
+export type AddKind = "link" | "subscription" | "manual";

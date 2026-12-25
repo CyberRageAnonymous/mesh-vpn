@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Mesh VPN</string>
+    <string name="notif_channel_name">Mesh VPN tunnel</string>
+    <string name="notif_channel_desc">Shows tunnel status while Mesh VPN is active.</string>
+    <string name="notif_title">Mesh VPN</string>
+    <string name="notif_text_connecting">Connecting…</string>
+    <string name="notif_text_connected">Connected</string>
+    <string name="notif_text_disconnected">Disconnected</string>
+</resources>

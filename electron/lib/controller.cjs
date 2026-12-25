@@ -1,0 +1,1025 @@
+// Ties the persisted store, relay list, health tester and tunnel engine
+// together. Every RPC in docs/CONTRACT.md lands here.
+
+const { Engine } = require("./engine.cjs");
+const nodesLib = require("./nodes.cjs");
+const tester = require("./tester.cjs");
+const { redact } = require("./redact.cjs");
+const { proxyOnlyMode } = require("./store.cjs");
+
+const BOOLEAN_SETTINGS = ["autoConnect", "smartRoute", "autoFailover", "killSwitch"];
+const THEMES = ["system", "dark", "light"];
+const DNS_CHOICES = ["cloudflare", "google"];
+
+function subscriptionTitle(url) {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, "");
+    return `${host} subscription`;
+  } catch {
+    return "Subscription";
+  }
+}
+
+function countOnline(health, nodes) {
+  return nodes.filter((node) => health?.[node.id]?.status === "online").length;
+}
+
+class MeshController {
+  constructor(options = {}) {
+    if (!options.store) throw new Error("MeshController needs a store.");
+    this.store = options.store;
+    this.store.load();
+
+    this.proxyOnly = options.proxyOnly ?? proxyOnlyMode();
+    this.emit = options.emit || (() => {});
+    this.fetchSubscription = options.fetchSubscription || nodesLib.fetchSubscription;
+    this.probeNode = options.probeNode || tester.probeNode;
+    this.testNodesFn = options.testNodes || tester.testNodes;
+    this.clipboard = options.clipboard || null;
+    this.openExternalFn = options.openExternal || null;
+    this.onThemeChange = options.onThemeChange || (() => {});
+    this.now = options.now || (() => Date.now());
+    this.monitorMs = options.monitorMs ?? Number(process.env.MESH_MONITOR_MS || 30000);
+    this.failoverWindowMs = options.failoverWindowMs ?? 60000;
+    this.failoverMax = options.failoverMax ?? 3;
+
+    this.transition = null;
+    this.testingPromise = null;
+    this.failoverPromise = null;
+    this.monitorTimer = null;
+    this.monitoring = false;
+    this.failoverTimes = [];
+    this.engineReady = false;
+
+    const engineOptions = {
+      dataDir: this.store.dataDir,
+      emitLog: (level, message) => {
+        this._log(level, message);
+        this._commit();
+      },
+      onTraffic: (traffic) => this._handleTraffic(traffic),
+      onUnexpectedExit: (info) => this._handleEngineExit(info),
+    };
+    this.engine = options.engine || new Engine(engineOptions);
+    if (options.engine) {
+      // Injected engines get the same callbacks as our real Engine.
+      this.engine.emitLog = engineOptions.emitLog;
+      this.engine.onTraffic = engineOptions.onTraffic;
+      this.engine.onUnexpectedExit = engineOptions.onUnexpectedExit;
+    }
+
+    this._normalizeLoadedState();
+  }
+
+  _normalizeLoadedState() {
+    const state = this.store.state;
+    state.version = this.store.version || state.version || "0.1.0";
+    state.platform = this.store.platform || state.platform;
+    state.status = "disconnected";
+    state.traffic = {
+      ...state.traffic,
+      status: "disconnected",
+      activeNodeId: null,
+      connectedAt: null,
+      upBps: 0,
+      downBps: 0,
+      sessionUp: 0,
+      sessionDown: 0,
+      error: null,
+      colo: null,
+    };
+    state.engine = {
+      mode: this.proxyOnly ? "proxy" : "tun",
+      ready: false,
+      note: this.proxyOnly ? "Local proxy mode (MESH_PROXY_ONLY)" : null,
+    };
+    for (const [id, health] of Object.entries(state.health)) {
+      if (!health || health.status === "checking") {
+        state.health[id] = {
+          nodeId: id,
+          status: "unknown",
+          latencyMs: null,
+          colo: null,
+          lastChecked: health?.lastChecked ?? null,
+          error: null,
+        };
+      }
+    }
+  }
+
+  // ---- small helpers -----------------------------------------------------
+
+  snapshot() {
+    const state = this.store.state;
+    state.status = state.traffic.status;
+    state.engine.ready = this.engineReady;
+    return JSON.parse(JSON.stringify(state));
+  }
+
+  _emitState() {
+    try {
+      this.emit({ type: "state", state: this.snapshot() });
+    } catch {
+      // A closing window must not break tunnel cleanup.
+    }
+  }
+
+  _pushToast(message, tone = "info") {
+    try {
+      this.emit({ type: "toast", message: redact(message), tone });
+    } catch {
+      // Ignore closed windows.
+    }
+  }
+
+  _commit() {
+    const state = this.store.state;
+    state.status = state.traffic.status;
+    state.engine.ready = this.engineReady;
+    this.store.scheduleSave();
+    this._emitState();
+  }
+
+  _persistNow() {
+    try {
+      this.store.save();
+    } catch {
+      // Disk errors should not take the tunnel down.
+    }
+  }
+
+  _log(level, message) {
+    this.store.addLog(level, redact(message));
+  }
+
+  _findNode(nodeId) {
+    return this.store.state.nodes.find((node) => node.id === nodeId) || null;
+  }
+
+  _liveNodeId() {
+    return this.store.state.traffic.activeNodeId;
+  }
+
+  _isBusy() {
+    const status = this.store.state.status;
+    return status === "connecting" || status === "disconnecting";
+  }
+
+  _ensureHealth(nodeId) {
+    const state = this.store.state;
+    if (!state.health[nodeId]) {
+      state.health[nodeId] = {
+        nodeId,
+        status: "unknown",
+        latencyMs: null,
+        colo: null,
+        lastChecked: null,
+        error: null,
+      };
+    }
+    return state.health[nodeId];
+  }
+
+  _fastestOnline(excludeId = null) {
+    const state = this.store.state;
+    const candidates = state.nodes
+      .filter((node) => node.id !== excludeId)
+      .map((node) => ({ node, health: state.health[node.id] }))
+      .filter((entry) => entry.health && entry.health.status === "online" && Number.isFinite(entry.health.latencyMs))
+      .sort((a, b) => a.health.latencyMs - b.health.latencyMs || a.node.createdAt - b.node.createdAt);
+    return candidates[0]?.node ?? null;
+  }
+
+  _stopMonitor() {
+    if (this.monitorTimer) {
+      clearInterval(this.monitorTimer);
+      this.monitorTimer = null;
+    }
+  }
+
+  _startMonitor() {
+    this._stopMonitor();
+    if (!Number.isFinite(this.monitorMs) || this.monitorMs <= 0) return;
+    this.monitorTimer = setInterval(() => {
+      void this._monitorTick().catch(() => {});
+    }, this.monitorMs);
+    this.monitorTimer.unref?.();
+  }
+
+  async _safeStopEngine() {
+    this._stopMonitor();
+    try {
+      await this.engine.stop();
+    } catch {
+      // Stopping an already-dead core is fine.
+    }
+    this.engineReady = false;
+    this.store.state.engine.ready = false;
+  }
+
+  // ---- RPC surface -------------------------------------------------------
+
+  async handle(method, params = {}) {
+    const safeParams = params && typeof params === "object" ? params : {};
+    switch (method) {
+      case "getState":
+        return this.snapshot();
+      case "connect":
+        return this.connect(safeParams);
+      case "disconnect":
+        return this.disconnect();
+      case "selectNode":
+        return this.selectNode(safeParams);
+      case "updateSettings":
+        return this.updateSettings(safeParams);
+      case "addNodes":
+        return this.addNodes(safeParams);
+      case "removeNode":
+        return this.removeNode(safeParams);
+      case "testNodes":
+        return this.testNodes();
+      case "refreshSubscriptions":
+        return this.refreshSubscriptions();
+      case "resetTraffic":
+        return this.resetTraffic();
+      case "clearLogs":
+        return this.clearLogs();
+      case "copyText":
+        return this.copyText(safeParams);
+      case "openExternal":
+        return this.openExternal(safeParams);
+      default:
+        throw new Error(`Unknown method: ${String(method)}`);
+    }
+  }
+
+  async updateSettings(params = {}) {
+    const patch = params.patch && typeof params.patch === "object" ? params.patch : {};
+    const state = this.store.state;
+    const previous = { ...state.settings };
+    const next = { ...state.settings };
+
+    if ("theme" in patch) {
+      if (!THEMES.includes(patch.theme)) throw new Error("Theme must be system, dark or light.");
+      next.theme = patch.theme;
+    }
+    if ("dns" in patch) {
+      if (!DNS_CHOICES.includes(patch.dns)) throw new Error("DNS must be cloudflare or google.");
+      next.dns = patch.dns;
+    }
+    for (const key of BOOLEAN_SETTINGS) {
+      if (!(key in patch)) continue;
+      if (typeof patch[key] !== "boolean") throw new Error(`${key} must be true or false.`);
+      next[key] = patch[key];
+    }
+    state.settings = next;
+    if (next.theme !== previous.theme) {
+      try {
+        this.onThemeChange(next.theme);
+      } catch {
+        // Theme is cosmetic; never block the setting.
+      }
+    }
+    if (next.killSwitch !== previous.killSwitch && state.status === "connected") {
+      this._log("info", "Kill switch changes take effect the next time you connect.");
+    }
+    this._commit();
+    return this.snapshot();
+  }
+
+  async addNodes(params = {}) {
+    let kind = params.kind;
+    let value = typeof params.value === "string" ? params.value.trim() : "";
+    if (kind === "auto") {
+      if (/^vless:\/\//i.test(value)) kind = "link";
+      else if (/^https?:\/\//i.test(value)) kind = "subscription";
+      else throw new Error("Expected a vless:// link or an http(s) subscription URL.");
+    }
+    if (kind === "link") {
+      const node = nodesLib.parseVlessLink(value, { source: "manual", createdAt: this.now() });
+      return this._insertNode(node);
+    }
+    if (kind === "manual") {
+      const node = nodesLib.manualToNode(params.manual);
+      node.createdAt = node.createdAt || this.now();
+      return this._insertNode(node);
+    }
+    if (kind === "subscription") {
+      return this._addSubscription(value, params.name);
+    }
+    throw new Error("Unknown relay import kind.");
+  }
+
+  _insertNode(node) {
+    const state = this.store.state;
+    if (state.nodes.some((existing) => existing.id === node.id)) {
+      throw new Error("That relay is already in your Mesh.");
+    }
+    state.nodes.push(node);
+    this._ensureHealth(node.id);
+    if (!state.activeNodeId || !this._findNode(state.activeNodeId)) {
+      state.activeNodeId = node.id;
+    }
+    this._log("info", `Added relay ${node.name}.`);
+    this._commit();
+    return this.snapshot();
+  }
+
+  async _addSubscription(url, name) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error("Enter a valid subscription URL, starting with https://.");
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("Subscriptions need an http:// or https:// URL.");
+    }
+    const state = this.store.state;
+    const subId = nodesLib.subscriptionIdFor(url);
+    const existing = state.subscriptions.find((sub) => sub.id === subId) || null;
+    try {
+      const decoded = await this.fetchSubscription(url);
+      // mergeSubscription mutates subscriptions, nodes and health. It keeps
+      // manual and builtin relays and replaces only this subscription's nodes.
+      const { sub, fresh } = nodesLib.mergeSubscription(this.store, url, decoded.nodes, name);
+      for (const node of fresh) this._ensureHealth(node.id);
+      sub.error = null;
+      this._log(
+        "info",
+        `Imported ${fresh.length} relay${fresh.length === 1 ? "" : "s"} from ${sub.name}.` +
+          (decoded.skipped ? ` Skipped ${decoded.skipped} unsupported line${decoded.skipped === 1 ? "" : "s"}.` : ""),
+      );
+      this._commit();
+      return this.snapshot();
+    } catch (err) {
+      const message = redact(err?.message || "Subscription failed.");
+      let sub = existing;
+      if (!sub) {
+        sub = {
+          id: subId,
+          name: String(name || "").trim() || subscriptionTitle(url),
+          url,
+          lastUpdated: null,
+          error: message,
+        };
+        state.subscriptions.push(sub);
+      } else {
+        sub.error = message;
+        if (String(name || "").trim()) sub.name = String(name).trim();
+      }
+      this._log("warn", `Subscription ${sub.name} failed: ${message}`);
+      this._persistNow();
+      this._commit();
+      throw new Error(message);
+    }
+  }
+
+  async refreshSubscriptions() {
+    const state = this.store.state;
+    if (state.subscriptions.length === 0) return this.snapshot();
+    for (const sub of [...state.subscriptions]) {
+      try {
+        const decoded = await this.fetchSubscription(sub.url);
+        const { fresh } = nodesLib.mergeSubscription(this.store, sub.url, decoded.nodes, sub.name);
+        for (const node of fresh) this._ensureHealth(node.id);
+        sub.error = null;
+        this._log("info", `Refreshed ${sub.name} (${fresh.length} relay${fresh.length === 1 ? "" : "s"}).`);
+      } catch (err) {
+        // Keep the previous relays from this subscription when refresh fails.
+        sub.error = redact(err?.message || "Subscription failed.");
+        this._log("warn", `Subscription ${sub.name} failed: ${sub.error}`);
+      }
+    }
+    this._persistNow();
+    this._commit();
+    return this.snapshot();
+  }
+
+  async removeNode(params = {}) {
+    const nodeId = typeof params.nodeId === "string" ? params.nodeId : "";
+    const node = this._findNode(nodeId);
+    if (!node) throw new Error("Relay not found.");
+    const state = this.store.state;
+    const removingLive =
+      this._liveNodeId() === nodeId ||
+      (state.activeNodeId === nodeId && (state.status === "connected" || state.status === "connecting" || state.status === "error"));
+
+    if (removingLive && (state.status === "connected" || state.status === "connecting" || this.engineReady)) {
+      await this.disconnect();
+    }
+
+    state.nodes = state.nodes.filter((item) => item.id !== nodeId);
+    delete state.health[nodeId];
+    if (state.activeNodeId === nodeId) {
+      state.activeNodeId = state.nodes[0]?.id ?? null;
+    }
+    if (state.traffic.activeNodeId === nodeId) {
+      state.traffic.activeNodeId = null;
+      if (state.status === "connected") {
+        state.status = "disconnected";
+        state.traffic.status = "disconnected";
+      }
+    }
+    this._log("info", `Removed relay ${node.name}.`);
+    this._commit();
+    return this.snapshot();
+  }
+
+  async selectNode(params = {}) {
+    const nodeId = typeof params.nodeId === "string" ? params.nodeId : "";
+    const node = this._findNode(nodeId);
+    if (!node) throw new Error("Relay not found.");
+    if (this.transition) await this.transition.catch(() => {});
+    if (this.failoverPromise) await this.failoverPromise.catch(() => {});
+
+    const state = this.store.state;
+    const wasSmart = state.settings.smartRoute;
+    state.settings.smartRoute = false;
+    const alreadySelected = state.activeNodeId === nodeId;
+
+    if (alreadySelected) {
+      if (wasSmart) this._commit();
+      return this.snapshot();
+    }
+    state.activeNodeId = nodeId;
+
+    if (state.status === "connected" && this.engineReady && this._liveNodeId() !== nodeId) {
+      state.settings.smartRoute = false;
+      this._log("info", `Switching to ${node.name}.`);
+      await this._startEngineFor(node, { resetFailover: true });
+      return this.snapshot();
+    }
+
+    this._commit();
+    return this.snapshot();
+  }
+
+  async _testAll() {
+    if (this.testingPromise) return this.testingPromise;
+    const nodes = [...this.store.state.nodes];
+    if (nodes.length === 0) return {};
+    const state = this.store.state;
+    for (const node of nodes) {
+      const previous = state.health[node.id];
+      state.health[node.id] = {
+        nodeId: node.id,
+        status: "checking",
+        latencyMs: null,
+        colo: null,
+        lastChecked: previous?.lastChecked ?? null,
+        error: null,
+      };
+    }
+    this._commit();
+
+    const run = (async () => {
+      let results = {};
+      try {
+        results =
+          (await this.testNodesFn(nodes, {
+            onResult: (health) => {
+              if (!health || !health.nodeId) return;
+              state.health[health.nodeId] = health;
+              if (state.health[health.nodeId].status === "online") {
+                const current = state.traffic.activeNodeId;
+                if (current && health.nodeId === current) {
+                  state.traffic.colo = health.colo ?? state.traffic.colo;
+                }
+              }
+              this._commit();
+            },
+          })) || {};
+      } finally {
+        for (const [id, health] of Object.entries(results)) {
+          state.health[id] = health;
+        }
+        for (const node of nodes) {
+          const health = state.health[node.id];
+          if (!health || health.status === "checking") {
+            state.health[node.id] = {
+              nodeId: node.id,
+              status: "offline",
+              latencyMs: null,
+              colo: null,
+              lastChecked: this.now(),
+              error: "No result from health check.",
+            };
+          }
+        }
+        this._commit();
+      }
+      return results;
+    })();
+
+    this.testingPromise = run.finally(() => {
+      this.testingPromise = null;
+    });
+    return this.testingPromise;
+  }
+
+  async testNodes() {
+    const nodes = this.store.state.nodes;
+    if (nodes.length === 0) return this.snapshot();
+    await this._testAll();
+    const online = countOnline(this.store.state.health, nodes);
+    this._log("info", `Tested ${nodes.length} relay${nodes.length === 1 ? "" : "s"}: ${online} online.`);
+    this._commit();
+    return this.snapshot();
+  }
+
+  connect(params = {}) {
+    if (this.transition) {
+      return this.transition.then(
+        () => this.snapshot(),
+        () => this.snapshot(),
+      );
+    }
+    const run = this._doConnect(params).finally(() => {
+      if (this.transition === run) this.transition = null;
+    });
+    this.transition = run;
+    return run;
+  }
+
+  async _doConnect(params = {}) {
+    if (this.failoverPromise) await this.failoverPromise.catch(() => {});
+    const state = this.store.state;
+    if (state.nodes.length === 0) throw new Error("Add a relay first.");
+
+    const requestedId = typeof params.nodeId === "string" && params.nodeId.trim() ? params.nodeId.trim() : null;
+    let target = null;
+
+    if (requestedId) {
+      target = this._findNode(requestedId);
+      if (!target) throw new Error("That relay is not in your Mesh.");
+      state.activeNodeId = target.id;
+      state.settings.smartRoute = false;
+    } else {
+      const current = state.settings.smartRoute ? null : this._findNode(state.activeNodeId);
+      if (state.settings.smartRoute || !current) {
+        await this._testAll();
+        target = this._fastestOnline();
+        if (!target) throw new Error("No live relays. Try testing again.");
+        state.activeNodeId = target.id;
+      } else {
+        target = current;
+      }
+    }
+
+    if (state.status === "connected" && this.engineReady && this._liveNodeId() === target.id) {
+      return this.snapshot();
+    }
+
+    this.failoverTimes = [];
+    await this._startEngineFor(target, { resetFailover: true });
+    return this.snapshot();
+  }
+
+  async _startEngineFor(node, options = {}) {
+    const state = this.store.state;
+    this._stopMonitor();
+    state.activeNodeId = node.id;
+    state.status = "connecting";
+    state.traffic.status = "connecting";
+    state.traffic.activeNodeId = null;
+    state.traffic.connectedAt = null;
+    state.traffic.upBps = 0;
+    state.traffic.downBps = 0;
+    state.traffic.sessionUp = 0;
+    state.traffic.sessionDown = 0;
+    state.traffic.error = null;
+    state.traffic.colo = null;
+    this.engineReady = false;
+    state.engine.ready = false;
+
+    this._log("info", `Connecting to ${node.name}...`);
+    this._commit();
+
+    let meta;
+    try {
+      meta = await this.engine.start({
+        node,
+        settings: { ...state.settings },
+        proxyOnly: this.proxyOnly,
+      });
+    } catch (err) {
+      await this._safeStopEngine();
+      const message = redact(err?.message || "Could not start the tunnel.");
+      state.status = "error";
+      state.traffic.status = "error";
+      state.traffic.activeNodeId = null;
+      state.traffic.connectedAt = null;
+      state.traffic.upBps = 0;
+      state.traffic.downBps = 0;
+      state.traffic.error = message;
+      state.traffic.colo = null;
+      state.engine.ready = false;
+      this._log("error", `Could not connect to ${node.name}: ${message}`);
+      this._commit();
+      this._persistNow();
+      return this.snapshot();
+    }
+
+    const mode = meta?.mode === "proxy" || this.proxyOnly ? "proxy" : "tun";
+    this.engineReady = true;
+    state.engine.mode = mode;
+    state.engine.ready = true;
+    state.engine.note = mode === "proxy" ? "Local proxy mode (MESH_PROXY_ONLY)" : null;
+    state.status = "connected";
+    state.traffic.status = "connected";
+    state.traffic.activeNodeId = node.id;
+    state.traffic.connectedAt = this.now();
+    state.traffic.upBps = 0;
+    state.traffic.downBps = 0;
+    state.traffic.sessionUp = 0;
+    state.traffic.sessionDown = 0;
+    state.traffic.error = null;
+    state.traffic.colo = state.health[node.id]?.colo ?? null;
+    if (options.resetFailover) this.failoverTimes = [];
+    this._log("info", mode === "proxy" ? `Connected to ${node.name} in local proxy mode.` : `Connected to ${node.name}.`);
+    this._commit();
+    this._startMonitor();
+    return this.snapshot();
+  }
+
+  async disconnect() {
+    if (this.transition) await this.transition.catch(() => {});
+    if (this.failoverPromise) await this.failoverPromise.catch(() => {});
+    return this._doDisconnect();
+  }
+
+  async _doDisconnect() {
+    const state = this.store.state;
+    const running = this.engineReady || Boolean(this.engine?.isRunning?.());
+    if (state.status === "disconnected" && !running) {
+      state.status = "disconnected";
+      state.traffic.status = "disconnected";
+      this._commit();
+      return this.snapshot();
+    }
+
+    state.status = "disconnecting";
+    state.traffic.status = "disconnecting";
+    state.traffic.upBps = 0;
+    state.traffic.downBps = 0;
+    state.traffic.error = null;
+    this._commit();
+
+    await this._safeStopEngine();
+    state.status = "disconnected";
+    state.traffic.status = "disconnected";
+    state.traffic.activeNodeId = null;
+    state.traffic.connectedAt = null;
+    state.traffic.upBps = 0;
+    state.traffic.downBps = 0;
+    state.traffic.sessionUp = 0;
+    state.traffic.sessionDown = 0;
+    state.traffic.error = null;
+    state.traffic.colo = null;
+    state.engine.ready = false;
+    this._log("info", "Disconnected.");
+    this._persistNow();
+    this._commit();
+    return this.snapshot();
+  }
+
+  _handleTraffic(traffic) {
+    const state = this.store.state;
+    if (state.traffic.status !== "connected" || !this.engineReady) return;
+    const upBps = Math.max(0, Math.round(Number(traffic?.upBps) || 0));
+    const downBps = Math.max(0, Math.round(Number(traffic?.downBps) || 0));
+    const deltaUp = Math.max(0, Math.round(Number(traffic?.deltaUp) || 0));
+    const deltaDown = Math.max(0, Math.round(Number(traffic?.deltaDown) || 0));
+    state.traffic.upBps = upBps;
+    state.traffic.downBps = downBps;
+    state.traffic.sessionUp += deltaUp;
+    state.traffic.sessionDown += deltaDown;
+    state.traffic.totalUp += deltaUp;
+    state.traffic.totalDown += deltaDown;
+    this.store.scheduleSave();
+    this._commit();
+  }
+
+  _handleEngineExit(info = {}) {
+    const state = this.store.state;
+    if (state.status !== "connected" && state.status !== "connecting") {
+      this.engineReady = false;
+      state.engine.ready = false;
+      return undefined;
+    }
+    if (this.failoverPromise) return this.failoverPromise;
+
+    this._stopMonitor();
+    this.engineReady = false;
+    state.engine.ready = false;
+
+    const failedId = state.traffic.activeNodeId || state.activeNodeId;
+    const failedNode = failedId ? this._findNode(failedId) : null;
+    const rawMessage = String(info?.message || "Tunnel stopped unexpectedly.");
+    const message = redact(rawMessage);
+
+    if (failedId) {
+      state.health[failedId] = {
+        ...(state.health[failedId] || { nodeId: failedId }),
+        nodeId: failedId,
+        status: "offline",
+        latencyMs: null,
+        colo: null,
+        lastChecked: this.now(),
+        error: "Tunnel dropped.",
+      };
+    }
+    state.traffic.colo = null;
+    state.traffic.upBps = 0;
+    state.traffic.downBps = 0;
+    this._log("warn", `Relay dropped: ${message}`);
+
+    const now = this.now();
+    this.failoverTimes = this.failoverTimes.filter((ts) => now - ts < this.failoverWindowMs);
+    const canFailover = state.settings.autoFailover && failedId && state.nodes.length > 0;
+    const tooMany = this.failoverTimes.length >= this.failoverMax;
+
+    if (canFailover && !tooMany) {
+      this.failoverTimes.push(now);
+      return this._failover({ failedId, engineDead: true, message }).finally(() => {});
+    }
+
+    if (canFailover && tooMany) {
+      this._log("error", "Relay keeps dropping. Pick another relay manually.");
+    }
+    state.status = "error";
+    state.traffic.status = "error";
+    state.traffic.error = message;
+    state.traffic.activeNodeId = null;
+    state.traffic.connectedAt = null;
+    this._persistNow();
+    this._commit();
+    return undefined;
+  }
+
+  _failover({ failedId, engineDead, message }) {
+    if (this.failoverPromise) return this.failoverPromise;
+    const run = this._doFailover({ failedId, engineDead, message }).finally(() => {
+      if (this.failoverPromise === run) this.failoverPromise = null;
+    });
+    this.failoverPromise = run;
+    return run;
+  }
+
+  async _doFailover({ failedId, engineDead }) {
+    const state = this.store.state;
+    const failedNode = failedId ? this._findNode(failedId) : null;
+    const previousConnectedAt = state.traffic.connectedAt;
+    const previousLiveId = state.traffic.activeNodeId;
+
+    state.status = "connecting";
+    state.traffic.status = "connecting";
+    state.traffic.activeNodeId = null;
+    state.traffic.connectedAt = null;
+    state.traffic.upBps = 0;
+    state.traffic.downBps = 0;
+    state.traffic.colo = null;
+    state.traffic.error = null;
+    this.engineReady = false;
+    state.engine.ready = false;
+    this._stopMonitor();
+    this._log("info", `Looking for a backup relay after ${failedNode?.name || "the live relay"} dropped.`);
+    this._commit();
+
+    try {
+      await this._testAll();
+    } catch {
+      // Health results already reflect failures; pick from what we have.
+    }
+
+    let next = this._fastestOnline(failedId);
+    if (!next && engineDead) next = this._fastestOnline(null);
+    if (!next) {
+      if (!engineDead) {
+        // The tunnel is still running; a failed probe is not a reason to kill it.
+        const current = previousLiveId ? this._findNode(previousLiveId) : null;
+        if (current) {
+          state.status = "connected";
+          state.traffic.status = "connected";
+          state.traffic.activeNodeId = current.id;
+          state.traffic.connectedAt = previousConnectedAt;
+          this.engineReady = true;
+          state.engine.ready = true;
+          state.traffic.error = null;
+          this._log("warn", `No backup relay answered. Staying on ${current.name}.`);
+          this._commit();
+          this._startMonitor();
+          return this.snapshot();
+        }
+      }
+      await this._safeStopEngine();
+      const error = "Relay dropped and no backup relay is online.";
+      state.status = "error";
+      state.traffic.status = "error";
+      state.traffic.activeNodeId = null;
+      state.traffic.connectedAt = null;
+      state.traffic.error = error;
+      state.engine.ready = false;
+      this._log("error", error);
+      this._persistNow();
+      this._commit();
+      return this.snapshot();
+    }
+
+    state.activeNodeId = next.id;
+    this._log("info", `Switching to ${next.name}.`);
+    await this._startEngineFor(next, { resetFailover: false });
+    return this.snapshot();
+  }
+
+  async _probeAlternates(liveId) {
+    const state = this.store.state;
+    const others = state.nodes.filter((node) => node.id !== liveId);
+    if (others.length === 0) return;
+    for (const node of others) {
+      state.health[node.id] = {
+        nodeId: node.id,
+        status: "checking",
+        latencyMs: null,
+        colo: null,
+        lastChecked: state.health[node.id]?.lastChecked ?? null,
+        error: null,
+      };
+    }
+    this._commit();
+    try {
+      await this.testNodesFn(others, {
+        onResult: (health) => {
+          if (!health?.nodeId) return;
+          state.health[health.nodeId] = health;
+          this._commit();
+        },
+      });
+    } catch {
+      // Leave previous health entries instead of failing the monitor loop.
+      for (const node of others) {
+        if (state.health[node.id]?.status === "checking") {
+          state.health[node.id] = {
+            nodeId: node.id,
+            status: "offline",
+            latencyMs: null,
+            colo: null,
+            lastChecked: this.now(),
+            error: "Health check failed.",
+          };
+        }
+      }
+      this._commit();
+    }
+  }
+
+  async _monitorTick() {
+    if (this.monitoring) return;
+    const state = this.store.state;
+    if (state.status !== "connected" || !this.engineReady) return;
+    const liveId = state.traffic.activeNodeId;
+    const live = liveId ? this._findNode(liveId) : null;
+    if (!live) return;
+
+    this.monitoring = true;
+    try {
+      let health;
+      try {
+        health = await this.probeNode(live);
+      } catch (err) {
+        health = {
+          nodeId: live.id,
+          status: "offline",
+          latencyMs: null,
+          colo: null,
+          lastChecked: this.now(),
+          error: redact(err?.message || "Health check failed."),
+        };
+      }
+      if (!health || !health.nodeId) {
+        health = {
+          nodeId: live.id,
+          status: "offline",
+          latencyMs: null,
+          colo: null,
+          lastChecked: this.now(),
+          error: "Health check failed.",
+        };
+      }
+      state.health[live.id] = health;
+
+      if (health.status === "online") {
+        if (health.colo) state.traffic.colo = health.colo;
+        this._commit();
+        if (state.settings.smartRoute) await this._probeAlternates(live.id);
+        return;
+      }
+
+      state.traffic.upBps = 0;
+      state.traffic.downBps = 0;
+      this._commit();
+      this._log("warn", `${live.name} stopped answering health checks.`);
+      if (state.settings.autoFailover) {
+        await this._failover({ failedId: live.id, engineDead: false });
+      } else {
+        this._log("warn", `Auto failover is off. Staying on ${live.name}.`);
+        this._commit();
+      }
+    } finally {
+      this.monitoring = false;
+    }
+  }
+
+  async resetTraffic() {
+    const state = this.store.state;
+    state.traffic.totalUp = 0;
+    state.traffic.totalDown = 0;
+    this._log("info", "Traffic counters reset.");
+    this._persistNow();
+    this._commit();
+    return this.snapshot();
+  }
+
+  async clearLogs() {
+    this.store.state.logs = [];
+    this._persistNow();
+    this._commit();
+    return this.snapshot();
+  }
+
+  async copyText(params = {}) {
+    if (!this.clipboard || typeof this.clipboard.writeText !== "function") {
+      throw new Error("Clipboard is not available.");
+    }
+    const text = String(params.text ?? "");
+    if (text.length > 200_000) throw new Error("That text is too large to copy.");
+    this.clipboard.writeText(text);
+    return { copied: true };
+  }
+
+  async openExternal(params = {}) {
+    let parsed;
+    try {
+      parsed = new URL(String(params.url ?? ""));
+    } catch {
+      throw new Error("That link is not valid.");
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("Only http and https links can be opened.");
+    }
+    if (typeof this.openExternalFn !== "function") throw new Error("Opening links is not available.");
+    await this.openExternalFn(parsed.toString());
+    return { opened: true };
+  }
+
+  async autoConnect() {
+    if (process.env.MESH_NO_AUTOCONNECT === "1") return false;
+    const state = this.store.state;
+    if (!state.settings.autoConnect || state.nodes.length === 0) return false;
+    if (state.status !== "disconnected" || this.transition) return false;
+    try {
+      await this.connect();
+      return this.store.state.status === "connected";
+    } catch (err) {
+      this._log("warn", `Auto connect failed: ${redact(err?.message || "no live relays")}`);
+      this._commit();
+      return false;
+    }
+  }
+
+  async shutdown() {
+    this._stopMonitor();
+    if (this.failoverPromise) {
+      try {
+        await this.failoverPromise;
+      } catch {
+        // Already stopping.
+      }
+    }
+    try {
+      await this.engine.stop();
+    } catch {
+      // Best effort.
+    }
+    // A closed app is never still connected, so save a clean disconnected
+    // snapshot instead of leaving "connected" on disk.
+    const state = this.store.state;
+    state.status = "disconnected";
+    state.traffic.status = "disconnected";
+    state.traffic.activeNodeId = null;
+    state.traffic.connectedAt = null;
+    state.traffic.upBps = 0;
+    state.traffic.downBps = 0;
+    state.traffic.sessionUp = 0;
+    state.traffic.sessionDown = 0;
+    state.traffic.error = null;
+    state.traffic.colo = null;
+    state.engine.ready = false;
+    this.engineReady = false;
+    this._persistNow();
+  }
+}
+
+module.exports = { MeshController, subscriptionTitle, countOnline };

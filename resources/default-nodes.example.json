@@ -1,0 +1,19 @@
+# Put your own relay links here when you want the app to start with them.
+# Each item can be a vless:// link or an object with address, port, uuid, path, name.
+#
+# Example:
+# {
+#   "nodes": [
+#     {
+#       "name": "Frankfurt Edge",
+#       "address": "mesh-edge.example.workers.dev",
+#       "port": 443,
+#       "uuid": "11111111-2222-3333-4444-555555555555",
+#       "path": "/mesh"
+#     }
+#   ]
+# }
+#
+# File format: { "nodes": [ ... ] } or a plain array. An array is also accepted.
+# Copy this file to resources/default-nodes.json (desktop) or
+# android/app/src/main/assets/default-nodes.json (Android) to bundle relays.

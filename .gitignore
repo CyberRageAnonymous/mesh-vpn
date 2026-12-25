@@ -1,0 +1,40 @@
+# dependencies
+node_modules/
+worker/node_modules/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
+
+# build output
+dist/
+release/
+*.log
+*.apk
+*.aab
+*.dmg
+*.exe
+*.msi
+*.AppImage
+*.deb
+*.rpm
+
+# engine binaries (fetched per platform)
+resources/bin/
+worker/.wrangler/
+worker/.dev.vars
+
+# env / secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+wrangler.local.toml
+
+# os / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
