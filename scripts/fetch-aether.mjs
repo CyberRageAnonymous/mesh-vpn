@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { crc32, inflateRawSync } from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION = process.env.AETHER_VERSION || "2.5.0";
@@ -208,19 +209,66 @@ async function expectedSha(archive) {
   return sha;
 }
 
-function extractArchive(archivePath, extractDir) {
-  let result;
-  if (archivePath.toLowerCase().endsWith(".zip") && process.platform === "win32") {
-    // The Windows runner tar choked on this zip and handed back junk, so I
-    // let PowerShell unpack it instead of guessing which tar is on PATH.
-    const quote = (value) => value.replace(/'/g, "''");
-    const command = `Expand-Archive -LiteralPath '${quote(archivePath)}' -DestinationPath '${quote(extractDir)}' -Force`;
-    result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8", timeout: 150_000 });
-  } else if (archivePath.toLowerCase().endsWith(".zip")) {
-    result = spawnSync("unzip", ["-q", "-o", archivePath, "-d", extractDir], { encoding: "utf8", timeout: 120_000 });
-  } else {
-    result = spawnSync("tar", ["-xf", archivePath, "-C", extractDir], { encoding: "utf8", timeout: 120_000 });
+// Windows runners tar choked on Aether's zip and PowerShell's Expand-Archive
+// handed back an empty folder, so I read the zip myself with zlib. It only
+// needs stored/deflated entries, which is what every Aether release uses.
+export function extractZip(archivePath, extractDir) {
+  const buf = readFileSync(archivePath);
+  const minEocd = Math.max(0, buf.length - 65557);
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= minEocd; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
   }
+  if (eocd < 0) throw new Error("Not a zip archive (no end of central directory).");
+  const total = buf.readUInt16LE(eocd + 10);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  const root = path.resolve(extractDir);
+  let offset = cdOffset;
+  for (let n = 0; n < total; n += 1) {
+    if (buf.readUInt32LE(offset) !== 0x02014b50) throw new Error("Broken zip central directory.");
+    const method = buf.readUInt16LE(offset + 10);
+    const expectedCrc = buf.readUInt32LE(offset + 16);
+    const packedSize = buf.readUInt32LE(offset + 20);
+    const plainSize = buf.readUInt32LE(offset + 24);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const localOffset = buf.readUInt32LE(offset + 42);
+    const rawName = buf.toString("utf8", offset + 46, offset + 46 + nameLen).replace(/\\/g, "/");
+    offset += 46 + nameLen + extraLen + commentLen;
+    if (rawName.endsWith("/")) continue;
+    const dest = path.resolve(root, rawName);
+    if (dest !== root && !dest.startsWith(root + path.sep)) {
+      throw new Error(`Zip entry escapes the extract folder: ${rawName}`);
+    }
+    if (packedSize === 0xffffffff || plainSize === 0xffffffff) throw new Error("Zip64 archives are not supported.");
+    if (buf.readUInt32LE(localOffset) !== 0x04034b50) throw new Error("Broken zip local header.");
+    const localNameLen = buf.readUInt16LE(localOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const packed = buf.subarray(dataStart, dataStart + packedSize);
+    let data;
+    if (method === 0) data = packed;
+    else if (method === 8) data = inflateRawSync(packed);
+    else throw new Error(`Unsupported zip compression method ${method} for ${rawName}.`);
+    if (data.length !== plainSize) throw new Error(`Zip size mismatch for ${rawName}.`);
+    if (typeof crc32 === "function" && (crc32(data) >>> 0) !== expectedCrc) {
+      throw new Error(`Zip checksum mismatch for ${rawName}.`);
+    }
+    mkdirSync(path.dirname(dest), { recursive: true });
+    writeFileSync(dest, data);
+  }
+}
+
+function extractArchive(archivePath, extractDir) {
+  if (archivePath.toLowerCase().endsWith(".zip")) {
+    extractZip(archivePath, extractDir);
+    return;
+  }
+  const result = spawnSync("tar", ["-xf", archivePath, "-C", extractDir], { encoding: "utf8", timeout: 120_000 });
   if (result.error) throw new Error(`Could not extract ${path.basename(archivePath)}: ${result.error.message}`);
   if (result.status !== 0) {
     throw new Error(`Could not extract ${path.basename(archivePath)}: ${(result.stderr || result.stdout || `exit ${result.status}`).trim()}`);
@@ -319,7 +367,9 @@ async function main() {
   });
 }
 
-main().catch((err) => {
-  console.error(`[aether] ${err?.message || err}`);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(`[aether] ${err?.message || err}`);
+    process.exit(1);
+  });
+}
