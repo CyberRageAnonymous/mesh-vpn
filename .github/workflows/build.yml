@@ -21,6 +21,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Fetch sing-box core
+        run: npm run fetch:core
+
       - name: Build UI
         run: npm run build:ui
 
@@ -83,9 +86,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platforms;android-37
-            build-tools;37.0.0
+          packages: 'platforms;android-37 build-tools;37.0.0'
 
       - name: Build debug APK
         run: |
