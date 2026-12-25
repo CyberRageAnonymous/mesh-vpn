@@ -43,9 +43,24 @@ npm run dist:win
 npm run dist:mac
 ```
 
-Linux targets AppImage + tar.gz. Windows targets NSIS. macOS targets dmg + zip. Packaging uses `electron-builder.yml` and bundles `dist/`, `electron/`, and `resources/bin` + `resources/default-nodes.json`.
+Linux targets AppImage + tar.gz. Windows targets NSIS. macOS targets dmg + zip (arm64 via `macos-latest`, x64 via `macos-15-intel`). Packaging uses `electron-builder.yml` and bundles `dist/`, `electron/`, and `resources/bin` + `resources/default-nodes.json`.
 
 If you need a local proxy-only run instead of TUN, set `MESH_PROXY_ONLY=1` before starting. Normal mode uses a TUN route.
+
+## GitHub Actions builds
+
+I don't build on my laptop. Every push to `main` runs two workflows and uploads artifacts:
+
+- `Build` tests the desktop app and worker, and uploads the Android debug APK as `mesh-vpn-debug-apk`.
+- `Desktop builds` packages `mesh-vpn-linux-x64` (AppImage + tar.gz), `mesh-vpn-windows-x64` (NSIS setup exe), `mesh-vpn-macos-arm64` (dmg + zip), and `mesh-vpn-macos-x64` (dmg + zip).
+
+Download them from the Artifacts section of the run. These are unsigned test builds: Windows SmartScreen will warn, and the macOS app is only ad-hoc signed, so right-click -> Open the first time. If macOS still refuses to launch it, clear the quarantine flag:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Mesh VPN.app"
+```
+
+TUN mode needs admin/root on Windows, macOS, and Linux; `MESH_PROXY_ONLY=1` works without elevation.
 
 ## Android
 

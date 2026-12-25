@@ -1,0 +1,101 @@
+name: Desktop builds
+
+# I build unsigned Windows, Linux and macOS packages on GitHub-hosted runners
+# so nobody has to install a build toolchain locally. This stays separate from
+# build.yml so a packaging hiccup can't take down the UI/tests/worker/Android jobs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            label: Linux x64
+            builder_args: --linux --x64
+            artifact_name: mesh-vpn-linux-x64
+            artifact_paths: |
+              release/*.AppImage
+              release/*.tar.gz
+          - runner: windows-latest
+            label: Windows x64
+            builder_args: --win --x64
+            artifact_name: mesh-vpn-windows-x64
+            artifact_paths: |
+              release/*-setup.exe
+          - runner: macos-latest
+            label: macOS arm64
+            builder_args: --mac --arm64
+            artifact_name: mesh-vpn-macos-arm64
+            artifact_paths: |
+              release/*.dmg
+              release/*.zip
+          - runner: macos-15-intel
+            label: macOS x64
+            builder_args: --mac --x64
+            artifact_name: mesh-vpn-macos-x64
+            artifact_paths: |
+              release/*.dmg
+              release/*.zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # fetch:core picks the runner OS/arch: Linux and macOS get sing-box,
+      # Windows gets sing-box.exe. It also runs `sing-box version` as a sanity check.
+      - name: Fetch sing-box core
+        run: npm run fetch:core
+
+      - name: Verify bundled core
+        shell: bash
+        run: |
+          ls -lh resources/bin/
+          test -n "$(ls -A resources/bin)"
+
+      - name: Build UI
+        run: npm run build:ui
+
+      - name: Test desktop
+        run: npm run test:desktop
+
+      # I don't have Apple/Windows certificates, so these packages are unsigned
+      # test builds. On macOS the app still gets an ad-hoc signature so arm64
+      # builds can launch; on Windows SmartScreen will warn.
+      - name: Package desktop app
+        run: npx electron-builder ${{ matrix.builder_args }} --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: List build output
+        shell: bash
+        run: ls -lh release/
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_paths }}
+          if-no-files-found: error
+          retention-days: 14

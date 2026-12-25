@@ -2,19 +2,25 @@ package com.cyberrage.meshvpn
 
 import android.app.Activity
 import android.content.Intent
+import android.content.res.AssetManager
 import android.graphics.Color
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.util.concurrent.CompletableFuture
 
 class MainActivity : Activity(), VpnConsentHost {
@@ -23,9 +29,14 @@ class MainActivity : Activity(), VpnConsentHost {
     private lateinit var meshHost: MeshHost
     private var pageLoadedOnce = false
     private var pendingVpnConsent: CompletableFuture<Boolean>? = null
+    private var lastWebError: String? = null
 
     companion object {
+        private const val TAG = "MeshWeb"
         private const val REQ_VPN = 4217
+        private const val ASSET_HOST = "appassets.androidplatform.net"
+        private const val ASSET_BASE_URL = "https://$ASSET_HOST/"
+        private const val BOOT_CHECK_DELAY_MS = 4500L
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -68,7 +79,10 @@ class MainActivity : Activity(), VpnConsentHost {
         webView.addJavascriptInterface(meshHost, "MeshNative")
         meshHost.installEventSink()
 
-        webView.loadUrl("file:///android_asset/www/index.html")
+        // I load from a synthetic https origin and serve the APK assets myself.
+        // Vite emits ES modules, and a file:// page has a null origin that the
+        // WebView blocks before the app can even mount.
+        webView.loadUrl(ASSET_BASE_URL + "index.html")
     }
 
     private fun configureWebView(view: WebView) {
@@ -81,12 +95,14 @@ class MainActivity : Activity(), VpnConsentHost {
         val settings = view.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.allowFileAccess = true
+        settings.allowFileAccess = false
         settings.allowContentAccess = false
         @Suppress("DEPRECATION")
         settings.allowFileAccessFromFileURLs = false
         @Suppress("DEPRECATION")
         settings.allowUniversalAccessFromFileURLs = false
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
         settings.setSupportZoom(false)
         settings.builtInZoomControls = false
         settings.displayZoomControls = false
@@ -96,6 +112,10 @@ class MainActivity : Activity(), VpnConsentHost {
         settings.cacheMode = WebSettings.LOAD_DEFAULT
 
         view.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                return serveAppAsset(request)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 return handleUrl(request.url)
             }
@@ -107,23 +127,173 @@ class MainActivity : Activity(), VpnConsentHost {
 
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
-                if (!pageLoadedOnce && url.startsWith("file:///android_asset/")) {
+                if (!pageLoadedOnce && isAssetUrl(url)) {
                     pageLoadedOnce = true
                     meshHost.onPageReady()
+                    scheduleBootCheck()
+                }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (request.isForMainFrame) {
+                    lastWebError = error.description?.toString()
+                    Log.e(TAG, "Main frame failed: ${error.errorCode} ${error.description} (${request.url})")
                 }
             }
         }
 
         view.webChromeClient = object : WebChromeClient() {
-            // I keep this minimal and avoid logging console messages in release.
+            override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR ||
+                    message.messageLevel() == ConsoleMessage.MessageLevel.WARNING
+                ) {
+                    lastWebError = message.message()
+                    Log.w(TAG, "console ${message.messageLevel()}: ${message.message()} (${message.sourceId()}:${message.lineNumber()})")
+                }
+                return true
+            }
+        }
+    }
+
+    // The WebView's file:// origin cannot load ES modules. I answer requests
+    // for one fake https host straight from assets/www so scripts, fonts and
+    // the native bridge all behave like a normal secure page.
+    private fun serveAppAsset(request: WebResourceRequest): WebResourceResponse? {
+        val uri = request.url ?: return null
+        if (!isAssetUri(uri)) return null
+
+        val method = request.method?.uppercase() ?: "GET"
+        if (method != "GET" && method != "HEAD") {
+            return emptyAssetResponse(405, "Method Not Allowed")
+        }
+
+        val rawPath = uri.encodedPath ?: "/"
+        val rawRelative = if (rawPath == "/" || rawPath.isEmpty()) "index.html" else rawPath.removePrefix("/")
+        val relative = try {
+            Uri.decode(rawRelative)
+        } catch (_: Throwable) {
+            return emptyAssetResponse(404, "Not Found")
+        }
+        if (relative.isBlank() || relative.contains("..") || relative.startsWith("/") || relative.contains('\\')) {
+            return emptyAssetResponse(404, "Not Found")
+        }
+
+        return try {
+            val mime = mimeTypeFor(relative)
+            val encoding = if (isTextMime(mime)) "utf-8" else null
+            val headers = hashMapOf(
+                "Cache-Control" to "no-cache",
+                "X-Content-Type-Options" to "nosniff",
+            )
+            val stream = assets.open("www/$relative", AssetManager.ACCESS_STREAMING)
+            if (method == "HEAD") {
+                stream.close()
+                WebResourceResponse(mime, encoding, 200, "OK", headers, ByteArrayInputStream(ByteArray(0)))
+            } else {
+                WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
+            }
+        } catch (_: IOException) {
+            emptyAssetResponse(404, "Not Found")
+        }
+    }
+
+    private fun emptyAssetResponse(statusCode: Int, reason: String): WebResourceResponse {
+        return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            statusCode,
+            reason,
+            emptyMap<String, String>(),
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+
+    private fun mimeTypeFor(path: String): String {
+        return when (path.substringAfterLast('.', "").lowercase()) {
+            "html", "htm" -> "text/html"
+            "js", "mjs" -> "text/javascript"
+            "css" -> "text/css"
+            "json" -> "application/json"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "svg" -> "image/svg+xml"
+            "ico" -> "image/x-icon"
+            "woff2" -> "font/woff2"
+            "woff" -> "font/woff"
+            "ttf" -> "font/ttf"
+            "otf" -> "font/otf"
+            "wasm" -> "application/wasm"
+            "txt" -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun isTextMime(mime: String): Boolean {
+        return mime.startsWith("text/") || mime == "application/json" || mime == "image/svg+xml"
+    }
+
+    private fun isAssetUri(uri: Uri): Boolean {
+        return uri.scheme.equals("https", ignoreCase = true) && uri.host.equals(ASSET_HOST, ignoreCase = true)
+    }
+
+    private fun isAssetUrl(url: String): Boolean {
+        return try {
+            isAssetUri(Uri.parse(url))
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun scheduleBootCheck() {
+        if (!::webView.isInitialized) return
+        webView.postDelayed({
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
+            webView.evaluateJavascript(
+                "(function(){var r=document.getElementById('root');return r?r.childElementCount:0;})()",
+            ) { value ->
+                if (isFinishing || isDestroyed) return@evaluateJavascript
+                if (value == "0" || value == "null") {
+                    Log.e(TAG, "UI did not mount after 4.5s; last web error: ${lastWebError ?: "none"}")
+                    showBootFallback()
+                }
+            }
+        }, BOOT_CHECK_DELAY_MS)
+    }
+
+    private fun showBootFallback() {
+        if (!::webView.isInitialized) return
+        val script = """
+            (function(){
+              var root = document.getElementById('root');
+              if (!root || root.childElementCount > 0 || document.getElementById('mesh-boot-fallback')) return;
+              var box = document.createElement('div');
+              box.id = 'mesh-boot-fallback';
+              box.setAttribute('role', 'alert');
+              box.style.cssText = 'position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:28px;text-align:center;color:#eef4ff;background:#05070f;font-family:system-ui,sans-serif;z-index:99999;';
+              var title = document.createElement('div');
+              title.textContent = 'Mesh VPN could not open its interface';
+              title.style.cssText = 'font-size:18px;font-weight:650;';
+              var hint = document.createElement('div');
+              hint.textContent = 'Close the app and open it again. If it stays like this, tell the author what your phone model is.';
+              hint.style.cssText = 'font-size:14px;line-height:1.5;color:#a9b7d0;max-width:320px;';
+              box.appendChild(title);
+              box.appendChild(hint);
+              root.appendChild(box);
+            })();
+        """.trimIndent()
+        try {
+            webView.evaluateJavascript(script, null)
+        } catch (_: Throwable) {
         }
     }
 
     private fun handleUrl(uri: Uri): Boolean {
-        val url = uri.toString()
-        if (url.startsWith("file:///android_asset/")) {
+        if (isAssetUri(uri)) {
             return false
         }
+        val url = uri.toString()
         val scheme = uri.scheme?.lowercase()
         if (scheme == "http" || scheme == "https") {
             try {

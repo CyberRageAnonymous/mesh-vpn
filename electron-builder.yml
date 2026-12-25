@@ -46,6 +46,7 @@ mac:
   icon: resources/brand/icon.png
   hardenedRuntime: false
   gatekeeperAssess: false
-  identity: null
+  # I ad-hoc sign so Apple Silicon builds run locally without a paid certificate.
+  identity: "-"
 dmg:
   title: Mesh VPN
