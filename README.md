@@ -52,7 +52,7 @@ If you need a local proxy-only run instead of TUN, set `MESH_PROXY_ONLY=1` befor
 Requirements:
 
 - JDK 17+ (I use a newer JDK locally; Gradle 9.5.1 is configured by the wrapper)
-- Android SDK with platform 37 and build-tools 37.0.0
+- Android SDK with platform 37.0 (`platforms;android-37.0`) and build-tools 37.0.0
 - `ANDROID_HOME` set, or `android/local.properties` pointing at your SDK
 
 Build:
