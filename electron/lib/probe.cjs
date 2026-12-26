@@ -178,7 +178,13 @@ function socksProbe(socksPort, options = {}) {
     }
 
     socket = net.connect({ host: "127.0.0.1", port });
-    socket.once("error", fail);
+    socket.once("error", (err) => {
+      if (stage !== "tls" && err && err.code === "ECONNRESET") {
+        fail(new Error("WARP probe connection closed early."));
+        return;
+      }
+      fail(err);
+    });
     socket.on("close", () => {
       if (settled || stage === "tls") return;
       fail(new Error("WARP probe connection closed early."));

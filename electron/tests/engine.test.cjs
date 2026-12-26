@@ -263,8 +263,8 @@ test("Aether args, paths and WARP timeout match the contract", () => {
     "--log-level",
     "info",
   ]);
-  assert.equal(aetherDataDir("/tmp/mesh"), "/tmp/mesh/aether");
-  assert.equal(masqueConfigPath("/tmp/mesh"), "/tmp/mesh/aether/warp-masque.toml");
+  assert.equal(aetherDataDir("/tmp/mesh"), path.join("/tmp/mesh", "aether"));
+  assert.equal(masqueConfigPath("/tmp/mesh"), path.join("/tmp/mesh", "aether", "warp-masque.toml"));
   assert.equal(WARP_READY_TIMEOUT_MS, 60000);
   assert.throws(() => buildAetherArgs({ port: 0, configPath: "x" }), /valid loopback SOCKS port/);
 });
