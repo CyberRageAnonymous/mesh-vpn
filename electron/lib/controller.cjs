@@ -6,6 +6,7 @@ const tester = require("./tester.cjs");
 const { redact } = require("./redact.cjs");
 const { socksProbe } = require("./probe.cjs");
 const { proxyOnlyMode, BUILTIN_WARP_NODE } = require("./store.cjs");
+const { DEFAULT_WARP_COUNTRY, WARP_COUNTRY_ERROR, isWarpCountry } = require("./aether.cjs");
 
 const BOOLEAN_SETTINGS = ["autoConnect", "smartRoute", "autoFailover", "killSwitch"];
 const THEMES = ["system", "dark", "light"];
@@ -85,6 +86,9 @@ class MeshController {
     state.version = this.store.version || state.version || "0.1.0";
     state.platform = this.store.platform || state.platform;
     state.status = "disconnected";
+    if (!isWarpCountry(state.settings?.warpCountry)) {
+      state.settings = { ...state.settings, warpCountry: DEFAULT_WARP_COUNTRY };
+    }
     state.traffic = {
       ...state.traffic,
       status: "disconnected",
@@ -294,6 +298,10 @@ class MeshController {
       if (!DNS_CHOICES.includes(patch.dns)) throw new Error("DNS must be cloudflare or google.");
       next.dns = patch.dns;
     }
+    if ("warpCountry" in patch) {
+      if (!isWarpCountry(patch.warpCountry)) throw new Error(WARP_COUNTRY_ERROR);
+      next.warpCountry = patch.warpCountry;
+    }
     for (const key of BOOLEAN_SETTINGS) {
       if (!(key in patch)) continue;
       if (typeof patch[key] !== "boolean") throw new Error(`${key} must be true or false.`);
@@ -309,6 +317,19 @@ class MeshController {
     }
     if (next.killSwitch !== previous.killSwitch && state.status === "connected") {
       this._log("info", "Kill switch changes take effect the next time you connect.");
+    }
+    if (next.warpCountry !== previous.warpCountry) {
+      this._log("info", `Aether WARP exit country set to ${next.warpCountry}.`);
+      const live = this._findNode(this._liveNodeId());
+      if (state.status === "connected" && this.engineReady && live?.kind === "warp") {
+        this._commit();
+        if (this.failoverPromise) await this.failoverPromise.catch(() => {});
+        const warp = this._warpNode();
+        if (warp && this.store.state.status === "connected" && this.engineReady) {
+          await this._startEngineFor(warp, { resetFailover: true });
+        }
+        return this.snapshot();
+      }
     }
     this._commit();
     return this.snapshot();
@@ -614,11 +635,19 @@ class MeshController {
     return this.snapshot();
   }
 
-  async _verifyTunnel() {
+  async _verifyTunnel(expectedCountry = null) {
+    let mismatchSeen = false;
+    let actualCountry = null;
     for (let attempt = 0; attempt < this.verifyAttempts; attempt += 1) {
       try {
         const probe = await this.socksProbe(this.engine.probePort, { timeoutMs: 6000 });
-        if (probe) return probe;
+        if (probe) {
+          if (!expectedCountry || probe.country === expectedCountry) return { probe, mismatchSeen: false, country: null };
+          // A probe that exits in another country is not a working WARP tunnel
+          // for this pick, so I count it as a mismatch and keep trying.
+          mismatchSeen = true;
+          actualCountry = probe.country || actualCountry;
+        }
       } catch {
         // I retry while the tunnel is still settling.
       }
@@ -626,11 +655,12 @@ class MeshController {
         await new Promise((resolve) => setTimeout(resolve, this.verifyDelayMs));
       }
     }
-    return null;
+    return { probe: null, mismatchSeen, country: actualCountry };
   }
 
   async _startEngineFor(node, options = {}) {
     const state = this.store.state;
+    const expectedCountry = node.kind === "warp" ? state.settings.warpCountry : null;
     this._stopMonitor();
     this.tunnelProbeFailures = 0;
     state.activeNodeId = node.id;
@@ -657,6 +687,7 @@ class MeshController {
       meta = await this.engine.start({
         node,
         settings: { ...state.settings },
+        exitCountry: expectedCountry,
         proxyOnly: this.proxyOnly,
       });
     } catch (err) {
@@ -680,10 +711,13 @@ class MeshController {
       return this.snapshot();
     }
 
-    const probe = await this._verifyTunnel();
+    const verification = await this._verifyTunnel(expectedCountry);
+    const probe = verification.probe;
     if (!probe) {
       await this._safeStopEngine();
-      const message = "The tunnel started but no traffic passed through it.";
+      const message = verification.mismatchSeen
+        ? `Aether WARP exited in ${verification.country || "an unknown country"} instead of ${expectedCountry}.`
+        : "The tunnel started but no traffic passed through it.";
       state.status = "error";
       state.traffic.status = "error";
       state.traffic.activeNodeId = null;
@@ -722,7 +756,7 @@ class MeshController {
     state.traffic.error = null;
     state.traffic.pingMs = probe.pingMs ?? null;
     state.traffic.country = probe.country
-      || (node.kind === "warp" && typeof this.engine.country === "string" ? this.engine.country : null)
+      || (node.kind === "warp" && this.engine.country === expectedCountry ? this.engine.country : null)
       || null;
     // Aether may have logged its exit location while I was still connecting;
     // the engine keeps the latest one for cases like that.
@@ -810,6 +844,8 @@ class MeshController {
     if (state.status !== "connected" || !this.engineReady) return;
     const live = this._findNode(state.traffic.activeNodeId);
     if (!live || live.kind !== "warp") return;
+    // A rejected Aether attempt for another country must not overwrite the UI.
+    if (validCountry && country !== state.settings.warpCountry) return;
     if (validColo) state.traffic.colo = colo;
     if (validCountry) state.traffic.country = country;
     this._commit();
@@ -1024,22 +1060,29 @@ class MeshController {
     this.monitoring = true;
     try {
       if (live.kind === "warp") {
+        const expectedCountry = state.settings.warpCountry;
         let probe = null;
         try {
           probe = await this.socksProbe(this.engine.probePort, { timeoutMs: 6000 });
         } catch {
           probe = null;
         }
-        if (probe) {
+        if (probe && probe.country === expectedCountry) {
           this.tunnelProbeFailures = 0;
           state.traffic.pingMs = probe.pingMs ?? state.traffic.pingMs;
-          if (probe.country) state.traffic.country = probe.country;
+          state.traffic.country = probe.country;
           if (probe.colo) state.traffic.colo = probe.colo;
           this._commit();
           return;
         }
         this.tunnelProbeFailures += 1;
-        this._log("warn", `${live.name} tunnel check failed.`);
+        const mismatch = probe
+          ? ` Exited in ${probe.country || "an unknown country"} instead of ${expectedCountry}.`
+          : "";
+        this._log(
+          "warn",
+          `${live.name} tunnel check failed (${this.tunnelProbeFailures}/${this.probeFailureLimit}).${mismatch}`,
+        );
         if (this.tunnelProbeFailures < this.probeFailureLimit) {
           this._commit();
           return;

@@ -22,8 +22,6 @@ import libv2ray.CoreController
 import libv2ray.Libv2ray
 import org.json.JSONObject
 import java.io.File
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -88,6 +86,7 @@ class MeshVpnService : VpnService() {
         const val ACTION_BLOCK = "com.cyberrage.meshvpn.action.BLOCK"
         const val EXTRA_NODE = "node"
         const val EXTRA_DNS = "dns"
+        const val EXTRA_WARP_COUNTRY = "warpCountry"
         const val CHANNEL_ID = "mesh_vpn"
         const val NOTIF_ID = 1001
         private val AETHER_COLO_RE = Regex("""\bvia\s+([A-Z]{3})\b""")
@@ -113,9 +112,9 @@ class MeshVpnService : VpnService() {
         @Volatile
         private var instance: MeshVpnService? = null
 
-        fun requestLiveStart(nodeJson: String, dns: String): Boolean {
+        fun requestLiveStart(nodeJson: String, dns: String, warpCountry: String): Boolean {
             val service = instance ?: return false
-            return service.submitLiveStart(nodeJson, dns)
+            return service.submitLiveStart(nodeJson, dns, warpCountry)
         }
 
         fun requestBlock(): Boolean {
@@ -161,6 +160,12 @@ class MeshVpnService : VpnService() {
     private var aetherListening = false
 
     @Volatile
+    private var aetherSocksReady = false
+
+    @Volatile
+    private var aetherExpectedCountry: String? = null
+
+    @Volatile
     private var aetherDropSent = false
 
     @Volatile
@@ -199,6 +204,7 @@ class MeshVpnService : VpnService() {
             ensureForeground(getString(R.string.notif_text_connecting))
             val nodeJson = intent.getStringExtra(EXTRA_NODE)
             val dns = intent.getStringExtra(EXTRA_DNS) ?: "cloudflare"
+            val warpCountry = intent.getStringExtra(EXTRA_WARP_COUNTRY) ?: DEFAULT_WARP_COUNTRY
             val node = try {
                 nodeJson?.let { nodeFromJson(JSONObject(it)) }
             } catch (_: Exception) {
@@ -210,7 +216,7 @@ class MeshVpnService : VpnService() {
                 finishService(null)
                 return START_NOT_STICKY
             }
-            executor.execute { startEngine(node, dns) }
+            executor.execute { startEngine(node, dns, warpCountry) }
         } else if (action == ACTION_BLOCK) {
             submitBlock()
         } else if (action == ACTION_STOP) {
@@ -256,7 +262,7 @@ class MeshVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun submitLiveStart(nodeJson: String, dns: String): Boolean {
+    private fun submitLiveStart(nodeJson: String, dns: String, warpCountry: String): Boolean {
         if (shuttingDown) return false
         return try {
             mainHandler.post {
@@ -278,7 +284,7 @@ class MeshVpnService : VpnService() {
                     finishService(null)
                     return@execute
                 }
-                startEngine(node, dns)
+                startEngine(node, dns, warpCountry)
             }
             true
         } catch (_: Throwable) {
@@ -318,12 +324,14 @@ class MeshVpnService : VpnService() {
 
     // ---- engine lifecycle --------------------------------------------------
 
-    private fun startEngine(node: MeshNode, dnsSetting: String) {
+    private fun startEngine(node: MeshNode, dnsSetting: String, warpCountry: String) {
         shuttingDown = false
         stoppedNotified = false
         stopEngineInternal(closeTun = true)
         aetherStopping = false
         aetherListening = false
+        aetherSocksReady = false
+        aetherExpectedCountry = null
         aetherDropSent = false
         lastAetherColo = null
         lastAetherCountry = null
@@ -343,7 +351,7 @@ class MeshVpnService : VpnService() {
                 return
             }
             try {
-                aetherPort = spawnAether(node, binary)
+                aetherPort = spawnAether(node, binary, warpCountry)
             } catch (err: Throwable) {
                 failStart(node.id, "Could not start Aether WARP: ${redact(err.message ?: "unknown error")}")
                 return
@@ -536,11 +544,16 @@ class MeshVpnService : VpnService() {
 
     // ---- aether warp --------------------------------------------------------
 
-    private fun spawnAether(node: MeshNode, binary: File): Int {
+    private fun spawnAether(node: MeshNode, binary: File, country: String?): Int {
+        // Aether checks --exit-loc before serving SOCKS and every 60s, so pin
+        // both the exit and the NAT64 hop to the selected country.
+        val exitCountry = if (isWarpCountry(country)) country!! else DEFAULT_WARP_COUNTRY
         val aetherDir = File(filesDir, "aether").apply { mkdirs() }
         val port = findFreeLoopbackPort()
         aetherStopping = false
         aetherListening = false
+        aetherSocksReady = false
+        aetherExpectedCountry = exitCountry
         aetherDropSent = false
         lastAetherColo = null
         lastAetherCountry = null
@@ -548,14 +561,15 @@ class MeshVpnService : VpnService() {
         val config = File(aetherDir, "warp-masque.toml")
         val proc = ProcessBuilder(
             binary.absolutePath,
-            // gool = WireGuard inside MASQUE through a foreign NAT64. Exit IP
-            // stays outside Iran instead of tagging the session as IR.
+            // gool = WireGuard inside MASQUE through a foreign NAT64.
             "--gool",
             "--turbo",
             "-4",
             "--quick-reconnect",
             "--exit-loc",
-            "!IR",
+            exitCountry,
+            "--nat64",
+            exitCountry,
             "--bind",
             "127.0.0.1:$port",
             "--masque-config",
@@ -577,8 +591,18 @@ class MeshVpnService : VpnService() {
             while (true) {
                 val line = reader.readLine() ?: break
                 rememberAetherLine(line)
+                if (line.contains("socks5 server listening", ignoreCase = true) &&
+                    aetherProcess === proc && !aetherStopping
+                ) {
+                    aetherSocksReady = true
+                }
                 val exit = AETHER_EXIT_RE.find(line)
                 val exitCountry = exit?.groupValues?.get(1)?.takeIf { it != "XX" && Regex("^[A-Z]{2}$").matches(it) }
+                val expectedCountry = aetherExpectedCountry
+                if (exitCountry != null && expectedCountry != null && exitCountry != expectedCountry) {
+                    // Aether logs a rejected exit before retrying.
+                    continue
+                }
                 val exitColo = exit?.groupValues?.get(2)?.takeIf { Regex("^[A-Z]{3}$").matches(it) }
                 val colo = exitColo ?: AETHER_COLO_RE.find(line)?.groupValues?.get(1)?.takeIf { Regex("^[A-Z]{3}$").matches(it) }
                 val coloChanged = !colo.isNullOrEmpty() && colo != lastAetherColo
@@ -640,15 +664,9 @@ class MeshVpnService : VpnService() {
         while (System.currentTimeMillis() < deadline) {
             if (aetherStopping || shuttingDown) return false
             if (!proc.isAlive) return false
-            try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress("127.0.0.1", port), 200)
-                }
-                return true
-            } catch (_: Throwable) {
-                // Not listening yet. A first run can scan for a while.
-            }
-            if (!proc.isAlive) return false
+            // Aether confirms its own SOCKS listener only after the exit is
+            // accepted; a TCP connect could win before that check.
+            if (aetherSocksReady) return true
             try {
                 Thread.sleep(200)
             } catch (_: InterruptedException) {
@@ -666,6 +684,8 @@ class MeshVpnService : VpnService() {
         aetherProcess = null
         aetherNodeId = null
         aetherListening = false
+        aetherSocksReady = false
+        aetherExpectedCountry = null
         if (proc != null) {
             try {
                 proc.destroy()

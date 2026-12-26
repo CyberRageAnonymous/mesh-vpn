@@ -65,6 +65,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     private val tunnelProbeFailureLimit = 3
     private var pendingColo: String? = null
     private var pendingCountry: String? = null
+    private var warpCountryMismatchSeen = false
+    private var lastWarpProbeCountry: String? = null
 
     private var dirty = false
     private var saveScheduled = false
@@ -317,12 +319,33 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             if (value !is Boolean) throw MeshException("killSwitch must be true or false.")
             next = next.copy(killSwitch = value)
         }
+        if (patch.has("warpCountry")) {
+            val value = patch.opt("warpCountry")
+            if (value !is String || !isWarpCountry(value)) {
+                throw MeshException("WARP exit country must be NL, GB, FI or US.")
+            }
+            next = next.copy(warpCountry = value)
+        }
 
         state.settings = next
         if (next.killSwitch != previous.killSwitch && state.status == "connected") {
             addLog("info", "Kill switch changes take effect the next time you connect.")
         }
+        val warpCountryChanged = next.warpCountry != previous.warpCountry
         commit()
+        if (warpCountryChanged) {
+            addLog("info", "Aether WARP exit country set to ${next.warpCountry}.")
+            val live = findNode(state.traffic.activeNodeId)
+            if (state.status == "connected" && engineReady && live?.kind == "warp") {
+                val warp = warpNode()
+                if (warp != null) {
+                    // Reconnect so Aether really switches exit country.
+                    startEngineFor(warp, resetFailover = true, interactive = false)
+                    return snapshot()
+                }
+            }
+            commit()
+        }
         return snapshot()
     }
 
@@ -762,13 +785,19 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
         // The core being up is not enough. I send a real trace request
         // through the tunnel before saying connected.
-        val probe = verifyTunnel()
+        val expectedCountry = if (node.kind == "warp") state.settings.warpCountry else null
+        val probe = verifyTunnel(expectedCountry)
         if (probe == null) {
             safeStopEngine()
             tunnelProbeFailures = 0
             pendingColo = null
             pendingCountry = null
-            val message = "The tunnel started but no traffic passed through it."
+            val message = if (warpCountryMismatchSeen && expectedCountry != null) {
+                val actual = lastWarpProbeCountry ?: "an unknown country"
+                "Aether WARP exited in $actual instead of $expectedCountry."
+            } else {
+                "The tunnel started but no traffic passed through it."
+            }
             state.status = "error"
             state.traffic = state.traffic.copy(
                 status = "error",
@@ -798,7 +827,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             EngineInfo("tun", true, null)
         }
         val exitColo = if (isWarp) {
-            pendingColo ?: probe.colo
+            probe.colo ?: pendingColo
         } else {
             state.health[node.id]?.colo ?: probe.colo
         }
@@ -827,15 +856,23 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         return true
     }
 
-    private fun verifyTunnel(): TunnelProbe? {
+    private fun verifyTunnel(expectedCountry: String?): TunnelProbe? {
         val attempts = 3
+        warpCountryMismatchSeen = false
+        lastWarpProbeCountry = null
         for (attempt in 0 until attempts) {
             val port = MeshVpnService.activeSocksPort
             if (port in 1..65535) {
-                try {
-                    return probeTunnel(port)
+                val probe = try {
+                    probeTunnel(port)
                 } catch (_: Throwable) {
                     // Tunnel may still be warming up. Try again.
+                    null
+                }
+                if (probe != null) {
+                    if (expectedCountry == null || probe.country == expectedCountry) return probe
+                    warpCountryMismatchSeen = true
+                    lastWarpProbeCountry = probe.country
                 }
             }
             if (attempt < attempts - 1) {
@@ -868,9 +905,10 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             pendingStart = future
         }
         val nodeJson = node.toJson().toString()
+        val warpCountry = state.settings.warpCountry
         try {
             val live = try {
-                MeshVpnService.requestLiveStart(nodeJson, state.settings.dns)
+                MeshVpnService.requestLiveStart(nodeJson, state.settings.dns, warpCountry)
             } catch (_: Throwable) {
                 false
             }
@@ -879,6 +917,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                     .setAction(MeshVpnService.ACTION_START)
                     .putExtra(MeshVpnService.EXTRA_NODE, nodeJson)
                     .putExtra(MeshVpnService.EXTRA_DNS, state.settings.dns)
+                    .putExtra(MeshVpnService.EXTRA_WARP_COUNTRY, warpCountry)
                 try {
                     app.startForegroundService(intent)
                 } catch (err: Throwable) {
@@ -1267,7 +1306,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             } catch (_: Throwable) {
                 null
             }
-            if (probe != null) {
+            val expected = state.settings.warpCountry
+            if (probe != null && probe.country == expected) {
                 tunnelProbeFailures = 0
                 state.traffic = state.traffic.copy(
                     pingMs = probe.pingMs,
@@ -1276,6 +1316,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 )
                 commit()
                 return
+            }
+            if (probe != null) {
+                addLog("warn", "WARP exited in ${probe.country ?: "an unknown country"}, expected $expected.")
             }
             tunnelProbeFailures += 1
             addLog(
@@ -1433,6 +1476,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             if (state.status == "connecting" && state.activeNodeId == nodeId) {
                 val target = findNode(nodeId) ?: return@execute
                 if (target.kind != "warp") return@execute
+                if (cleanCountry != null && cleanCountry != state.settings.warpCountry) return@execute
                 if (cleanColo != null) pendingColo = cleanColo
                 if (cleanCountry != null) pendingCountry = cleanCountry
                 return@execute
@@ -1440,6 +1484,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             if (state.status != "connected" || !engineReady) return@execute
             val live = findNode(state.traffic.activeNodeId) ?: return@execute
             if (live.kind != "warp" || live.id != nodeId) return@execute
+            if (cleanCountry != null && cleanCountry != state.settings.warpCountry) return@execute
             val traffic = state.traffic
             val nextColo = cleanColo ?: traffic.colo
             val nextCountry = cleanCountry ?: traffic.country

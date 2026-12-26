@@ -62,6 +62,7 @@ type ConnectionStatus = "disconnected" | "connecting" | "connected" | "disconnec
 type ThemeSetting = "system" | "dark" | "light";
 type StyleSetting = "lite" | "glass";
 type DnsSetting = "cloudflare" | "google";
+type WarpCountry = "NL" | "GB" | "FI" | "US";
 
 type EngineKind = "vless" | "warp";
 
@@ -98,6 +99,7 @@ interface Settings {
   autoFailover: boolean;      // if the live relay dies, move to the next live relay
   killSwitch: boolean;        // strict TUN route; blocks traffic if tunnel dies
   dns: DnsSetting;            // cloudflare = 1.1.1.1 / google = 8.8.8.8
+  warpCountry: WarpCountry;   // Aether WARP exit country, default "NL"
 }
 
 interface TrafficStats {
@@ -150,10 +152,16 @@ Manual node input: `{ name, address, port, uuid, path, host?, sni? }` — missin
 default to `address`; missing path defaults to `/mesh`; port defaults to `443`.
 
 Settings validation on both hosts: `theme` is `system | dark | light` (default `system`),
-`style` is `lite | glass` (default `lite`), `dns` is `cloudflare | google`. Old saved
-state without `style` loads as `lite`. `updateSettings` rejects bad values with a clear
-English error. Only settings, nodes, subscriptions, logs and traffic totals persist;
-live traffic fields (`pingMs`, `country`, `colo`, status, timers) reset on load.
+`style` is `lite | glass` (default `lite`), `dns` is `cloudflare | google`, and
+`warpCountry` is `NL | GB | FI | US` (default `NL`). Bad `warpCountry` errors with exactly
+`WARP exit country must be NL, GB, FI or US.`. Old saved state without `style` loads as
+`lite`; missing or invalid `warpCountry` loads as `NL` without touching saved relays.
+`updateSettings` rejects bad values with a clear English error. Changing `warpCountry`
+logs `Aether WARP exit country set to <CC>.`. If WARP is live, the host reconnects it to
+the new country (real exit switch, not just a label); if idle or on a relay it only saves
+the setting for the next WARP connect. Only settings, nodes, subscriptions, logs and
+traffic totals persist; live traffic fields (`pingMs`, `country`, `colo`, status, timers)
+reset on load.
 
 ## VLESS share links
 
@@ -195,35 +203,41 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   through it: desktop sing-box outbound `socks` -> `127.0.0.1:<aetherPort>`, Android
   Xray-core outbound `socks` -> the same loopback port behind hev-socks5-tunnel. Keep
   DNS interception, kill switch, stats and traffic accounting in the local core.
-- Aether invocation (non-interactive): `--gool --turbo -4 --quick-reconnect --exit-loc !IR
-  --bind 127.0.0.1:<aetherPort> --masque-config <dataDir>/aether/warp-masque.toml
-  --log-level info`. `--exit-loc !IR` refuses any tunnel whose exit country is IR (checked
-  before SOCKS opens and every 60s), so no foreign exit means no SOCKS listener rather than
-  an IR exit leak. `--quick-reconnect` still reuses the cached MASQUE gateway. Keep
-  `warp-masque.toml`, Aether's `warp-masque-lastconn.toml`, and `warp-masque-gool.toml`
-  (the gool WireGuard identity) between runs so later connects load the saved identities
-  and cached gateway instead of registering/scanning again; the first connect registers
-  the gool identity once. Start Aether and the local core together to overlap boot time.
-  Wait for the Aether SOCKS port and the core Clash API/process to be ready before
-  reporting connected (up to 60s for a first scan). On stop kill Aether and keep the
-  identity files.
-- If Aether exits or its SOCKS listener disappears while live, treat it as an engine drop
-  and follow the failover rules below. Parse Aether's exit-location log line
+- Aether invocation (non-interactive): `--gool --turbo -4 --quick-reconnect --exit-loc <CC>
+  --nat64 <CC> --bind 127.0.0.1:<aetherPort> --masque-config
+  <dataDir>/aether/warp-masque.toml --log-level info`, where `<CC>` is the selected
+  `settings.warpCountry`. The pinned Aether's gool NAT64 supports only NL, GB, FI and US,
+  so those are the only offered exits and both flags are pinned to the pick.
+  `--exit-loc <CC>` refuses any tunnel whose exit country is not `<CC>` (checked before
+  SOCKS opens and every 60s), so a wrong exit means no SOCKS listener rather than a
+  mismatched or IR leak. `--nat64 <CC>` picks the matching inside-Iran NAT64 and skips
+  Aether's slow auto-probing. `--quick-reconnect` still reuses the cached MASQUE gateway.
+  Keep `warp-masque.toml`, Aether's `warp-masque-lastconn.toml`, and
+  `warp-masque-gool.toml` (the gool WireGuard identity) between runs so later connects
+  load the saved identities and cached gateway instead of registering/scanning again; the
+  first connect registers the gool identity once. Start Aether and the local core
+  together to overlap boot time. Readiness waits for Aether's `socks5 server listening`
+  log line (not a TCP connect, because Aether binds the port before the tunnel is ready)
+  plus the core Clash API/process (up to 60s for a first scan). On stop kill Aether and
+  keep the identity files.
+- If Aether exits or its listener disappears while live, treat it as an engine drop and
+  follow the failover rules below. Parse Aether's exit-location log line
   (`gool exit: <ip>, <CC> via <COLO>`) and set `traffic.colo` and `traffic.country` while
-  WARP is live when available. Keep `parseColo` working for the `via <COLO>` form.
+  WARP is live when available, ignoring exit lines whose country is not the selected
+  `warpCountry`. Keep `parseColo` working for the `via <COLO>` form.
 - WARP has no HTTP health entry, but it still gets a real ping. Right after the engine
   reports ready (and on each ~30s monitor tick while live) the host sends a small HTTPS
   request through the tunnel to `https://www.cloudflare.com/cdn-cgi/trace` (6s timeout)
   and stores the full round-trip time in `traffic.pingMs`. The trace body's `loc=<CC>`
   and `colo=<COLO>` also fill `traffic.country` / `traffic.colo` when present. Both
   hosts probe through a loopback mixed/SOCKS inbound that goes out through the live
-  tunnel (desktop `engine.probePort`; Android Xray's local SOCKS inbound). The first
-  successful probe is required before reporting `connected`; see Connectivity
-  verification below.
-- While WARP is live, a failed monitor probe keeps the last ping/country/colo and bumps
-  a failure counter. Any good probe resets it. Three failed ticks in a row count as a
-  drop: stop the engine, log `Aether WARP stopped passing traffic.`, reset the live
-  traffic fields and follow the failover rules.
+  tunnel (desktop `engine.probePort`; Android Xray's local SOCKS inbound). For WARP, a
+  probe is only accepted when `loc` equals `settings.warpCountry`; a different or missing
+  country is not reported as connected. See Connectivity verification below.
+- While WARP is live, a failed or wrong-country monitor probe keeps the last
+  ping/country/colo and bumps a failure counter. Any good matching probe resets it.
+  Three failed ticks in a row count as a drop: stop the engine, log `Aether WARP stopped
+  passing traffic.`, reset the live traffic fields and follow the failover rules.
 - A missing Aether binary is a normal connect error, never a crash.
 
 ## Connectivity verification (both hosts)
@@ -235,10 +249,14 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 - Only after a probe succeeds may the host set status `connected`, `engine.ready = true`
   and start the monitor. That probe sets `traffic.pingMs`, `traffic.country` and
   `traffic.colo` from the trace result (plus any Aether exit log values already seen).
-- If every attempt fails, stop the engine and return a connect error with the exact
-  message `The tunnel started but no traffic passed through it.`. Status becomes `error`,
-  live traffic fields reset to null, and this is treated like an engine-start failure
-  (no failover; keep the selected node).
+  For WARP, the probe's `loc` must equal `settings.warpCountry`; a wrong or missing
+  country counts as a failed attempt (and is remembered as a mismatch).
+- If every attempt fails, stop the engine and return a connect error. For WARP with a
+  seen country mismatch the message is `Aether WARP exited in <CC> instead of <expected>.`,
+  or `Aether WARP exited in an unknown country instead of <expected>.` when the trace had
+  no `loc`; otherwise it is the exact message `The tunnel started but no traffic passed
+  through it.`. Status becomes `error`, live traffic fields reset to null, and this is
+  treated like an engine-start failure (no failover; keep the selected node).
 - Desktop engines expose `probePort`: in TUN mode a hidden loopback mixed inbound on a
   free port, in proxy-only mode the existing mixed inbound port. Packaging/old fake
   engines without `probePort` fail verification cleanly.
@@ -272,11 +290,12 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     from each health probe's `latencyMs`, and live WARP refreshes it with each successful
     tunnel probe. Failed WARP probes keep the previous value.
   - `traffic.country` is the ISO alpha-2 exit country. Hosts fill it for WARP from
-    Aether's `gool exit` line or the trace probe's `loc`. Relays may leave it null; the
-    UI falls back to mapping `traffic.colo` through a built-in Cloudflare colo → country
-    table (e.g. `FRA` → `DE`, `LHR` → `GB`). `traffic.pingMs`, `traffic.country` and
-    `traffic.colo` reset to null whenever the tunnel disconnects, errors, starts
-    connecting or switches node.
+    Aether's `gool exit` line or the trace probe's `loc`, and for WARP it always matches
+    the selected `warpCountry` (wrong-country live colo events are ignored). Relays may
+    leave it null; the UI falls back to mapping `traffic.colo` through a built-in
+    Cloudflare colo → country table (e.g. `FRA` → `DE`, `LHR` → `GB`). `traffic.pingMs`,
+    `traffic.country` and `traffic.colo` reset to null whenever the tunnel disconnects,
+    errors, starts connecting or switches node.
 - Health test: request `https://<address>:<port>/health?probe=1` with a 6s timeout.
   `latencyMs` is the rounded round-trip time, `colo` comes from JSON (`colo`). A node is
   online only on HTTP 200 with `ok: true`.
@@ -288,15 +307,21 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     with WARP. TUN mode adds a hidden loopback mixed inbound on a free port for the
     tunnel probe. `route.auto_detect_interface` is on, and WARP TUN also sets
     `route.find_process` plus a first rule sending `process_name` `aether`/`aether.exe`
-    to `direct`, so Aether's own upstream packets never loop back into the TUN.
+    to `direct`, so Aether's own upstream packets never loop back into the TUN. Route
+    rules include `{ action: "hijack-dns", port: 53 }` before the `ip_is_private`
+    direct rule, so router/LAN DNS is answered by the remote DoH server through the
+    proxy instead of leaking or breaking sites that depend on proxied DNS.
   - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`. WARP
     runs `libaether.so` from `applicationInfo.nativeLibraryDir` with the same flags
-    (`--gool --turbo -4 --quick-reconnect --exit-loc !IR --bind
+    (`--gool --turbo -4 --quick-reconnect --exit-loc <CC> --nat64 <CC> --bind
     127.0.0.1:<aetherPort> --masque-config <filesDir>/aether/warp-masque.toml
     --log-level info`) and points the Xray `proxy` outbound at its loopback SOCKS5 port.
     Config and identities live in `<filesDir>/aether/`. Xray DNS uses
     `queryStrategy: "UseIPv4"` with IP-literal DoH URLs (`https://1.1.1.1/dns-query` /
     `https://8.8.8.8/dns-query`), and Xray's loopback SOCKS inbound is the probe target.
+    WARP lets remaining UDP (QUIC, calls) reach the `proxy` outbound because Aether
+    supports UDP, while the Xray DNS port 53 rule still sends DNS to `dns-out` and IPv6
+    stays blocked; VLESS relays keep the UDP block because the Worker is TCP-only.
   - `engine.note` is `"Aether WARP (free WARP)"` while connected through WARP (plus
     `" · local proxy"` on desktop proxy-only), otherwise null or the existing proxy note.
 - Never log UUIDs, full subscription URLs, or tokens. Diagnostics redact them. Also

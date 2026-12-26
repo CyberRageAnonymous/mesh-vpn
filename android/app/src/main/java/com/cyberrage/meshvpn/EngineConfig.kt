@@ -178,13 +178,16 @@ fun buildXrayConfig(
                 .put("outboundTag", "block"),
         )
     }
-    // The relay carries TCP only, so remaining UDP fails fast instead of hanging.
-    rules.put(
-        JSONObject()
-            .put("type", "field")
-            .put("network", "udp")
-            .put("outboundTag", "block"),
-    )
+    // The relay carries TCP only, so remaining UDP fails fast instead of
+    // hanging. Aether handles UDP (QUIC, calls), so WARP sends it to proxy.
+    if (node.kind != "warp") {
+        rules.put(
+            JSONObject()
+                .put("type", "field")
+                .put("network", "udp")
+                .put("outboundTag", "block"),
+        )
+    }
     rules.put(
         JSONObject()
             .put("type", "field")

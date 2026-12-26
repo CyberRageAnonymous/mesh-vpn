@@ -1,7 +1,8 @@
 // Aether WARP CLI helper. The pinned v2.5.0 binary speaks MASQUE to Cloudflare
 // WARP and exposes a local SOCKS5 listener that sing-box routes through.
 // I run it in gool mode (WireGuard inside MASQUE via a public NAT64) so the
-// exit address lands outside Iran, and refuse any tunnel that still exits IR.
+// exit address lands outside Iran. gool NAT64 only supports NL, GB, FI and US,
+// so those are the only exit countries I offer and pin both flags to the pick.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -10,6 +11,13 @@ const { tail } = require("./redact.cjs");
 const AETHER_COLO_RE = /\bvia\s+([A-Z]{3})\b/;
 const AETHER_EXIT_RE = /\bgool exit:\s*[^,\s]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b/;
 const MISSING_ERROR = "Aether WARP engine is missing. Reinstall Mesh VPN or add a relay.";
+const WARP_COUNTRIES = Object.freeze(["NL", "GB", "FI", "US"]);
+const DEFAULT_WARP_COUNTRY = "NL";
+const WARP_COUNTRY_ERROR = "WARP exit country must be NL, GB, FI or US.";
+
+function isWarpCountry(value) {
+  return typeof value === "string" && WARP_COUNTRIES.includes(value);
+}
 
 function aetherBinName() {
   return process.platform === "win32" ? "aether.exe" : "aether";
@@ -34,19 +42,25 @@ function masqueConfigPath(dataDir) {
   return path.join(aetherDataDir(dataDir), "warp-masque.toml");
 }
 
-function buildAetherArgs({ port, configPath } = {}) {
+function buildAetherArgs({ port, configPath, country } = {}) {
   const socksPort = Number(port);
   if (!Number.isInteger(socksPort) || socksPort < 1 || socksPort > 65535) {
     throw new Error("Aether needs a valid loopback SOCKS port.");
   }
   if (!configPath) throw new Error("Aether needs a MASQUE config path.");
+  const exitCountry = country ?? DEFAULT_WARP_COUNTRY;
+  if (!isWarpCountry(exitCountry)) throw new Error(WARP_COUNTRY_ERROR);
+  // Both flags get the picked country: --nat64 picks the inside-Iran NAT64
+  // that lands in that country, and --exit-loc makes Aether verify it.
   return [
     "--gool",
     "--turbo",
     "-4",
     "--quick-reconnect",
     "--exit-loc",
-    "!IR",
+    exitCountry,
+    "--nat64",
+    exitCountry,
     "--bind",
     `127.0.0.1:${socksPort}`,
     "--masque-config",
@@ -86,6 +100,10 @@ module.exports = {
   AETHER_COLO_RE,
   AETHER_EXIT_RE,
   MISSING_ERROR,
+  WARP_COUNTRIES,
+  DEFAULT_WARP_COUNTRY,
+  WARP_COUNTRY_ERROR,
+  isWarpCountry,
   aetherBinName,
   findAetherBinary,
   aetherDataDir,

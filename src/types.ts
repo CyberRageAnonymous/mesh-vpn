@@ -12,6 +12,7 @@ export type ThemeSetting = "system" | "dark" | "light";
 // the full Liquid Glass blur, glow and motion back on.
 export type StyleSetting = "lite" | "glass";
 export type DnsSetting = "cloudflare" | "google";
+export type WarpCountry = "NL" | "GB" | "FI" | "US";
 export type Platform = "android" | "linux" | "windows" | "macos" | "web";
 export type NodeKind = "vless" | "warp";
 
@@ -50,6 +51,8 @@ export interface Settings {
   autoFailover: boolean;
   killSwitch: boolean;
   dns: DnsSetting;
+  // Exit country I want Aether WARP to use when it connects.
+  warpCountry: WarpCountry;
 }
 
 export interface TrafficStats {

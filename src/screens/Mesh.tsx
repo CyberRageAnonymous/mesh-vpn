@@ -12,12 +12,12 @@ import {
   Waypoints,
   X,
 } from "lucide-react";
-import type { MeshNode, MeshState, NodeHealth } from "../types";
+import type { AddKind, MeshNode, MeshState, NodeHealth, WarpCountry } from "../types";
 import type { MeshActions } from "../hooks/useMesh";
 import { Switch } from "../components/Controls";
 import { Flag } from "../components/Flag";
+import { WARP_COUNTRIES, countryName } from "../countries";
 import { formatPing, nodeHue, nodeInitials, timeAgo } from "../format";
-import type { AddKind } from "../types";
 
 function nodeStatusText(health: NodeHealth | undefined): string {
   if (!health || health.status === "unknown") return "Not tested";
@@ -133,14 +133,20 @@ function WarpCard({
   live,
   pingMs,
   country,
+  selectedCountry,
+  pickerDisabled,
   onSelect,
+  onPickCountry,
 }: {
   node: MeshNode;
   selected: boolean;
   live: boolean;
   pingMs: number | null;
   country: string | null;
+  selectedCountry: WarpCountry;
+  pickerDisabled: boolean;
   onSelect: () => void;
+  onPickCountry: (code: WarpCountry) => void;
 }) {
   // I keep WARP separate from my relays. It is built in, so I never
   // health-probe it or offer to remove it. While it is live the tunnel probe
@@ -152,6 +158,9 @@ function WarpCard({
     : selected
       ? "Ready · no setup"
       : "Built in · no setup";
+  const targetLabel = countryName(selectedCountry) ?? selectedCountry;
+  const liveLabel = country ? countryName(country) ?? country : null;
+  const shownExit = live && country ? country : selectedCountry;
   return (
     <article className={`glass node-card${selected ? " is-selected" : ""}`}>
       <button
@@ -176,7 +185,7 @@ function WarpCard({
             {live ? <span className="live-badge">LIVE</span> : null}
           </span>
           <span className="node-addr" style={{ display: "block" }}>
-            Free Cloudflare WARP · no account
+            Free Cloudflare WARP · exits {live ? liveLabel ?? targetLabel : targetLabel}
           </span>
           <span className="node-status">
             <span className="status-dot on" aria-hidden="true" />
@@ -194,10 +203,50 @@ function WarpCard({
           </span>
         ) : null}
       </button>
+
+      <div className="warp-exit">
+        <div className="warp-exit-head">
+          <span className="warp-exit-label">Exit country</span>
+          <span className="warp-exit-selected tnum">
+            <Flag code={selectedCountry} size={14} />
+            {selectedCountry}
+          </span>
+        </div>
+        <div className="warp-country-grid" role="group" aria-label="Aether WARP exit country">
+          {WARP_COUNTRIES.map((code) => {
+            const active = code === selectedCountry;
+            const liveHere = live && country === code;
+            return (
+              <button
+                key={code}
+                type="button"
+                className={`warp-country-btn${active ? " is-active" : ""}${liveHere ? " is-live" : ""}`}
+                aria-pressed={active}
+                disabled={pickerDisabled}
+                onClick={() => onPickCountry(code)}
+                title={countryName(code) ?? code}
+                aria-label={`${countryName(code) ?? code}${liveHere ? ", live exit" : ""}`}
+              >
+                <Flag code={code} size={16} />
+                <span className="warp-country-text">
+                  <span className="warp-country-name">{countryName(code) ?? code}</span>
+                  <span className="warp-country-code tnum">
+                    {code}{liveHere ? " · live" : ""}
+                  </span>
+                </span>
+                {active ? <Check size={13} strokeWidth={3} className="warp-country-check" aria-hidden="true" /> : null}
+              </button>
+            );
+          })}
+        </div>
+        <p className="warp-exit-note">Aether exits here for real — WARP refuses any other country.</p>
+      </div>
+
       <div className="node-foot">
         <span className="proto-chip">WARP</span>
         <span className="proto-chip">GOOL</span>
         <span className="proto-chip">BUILT IN</span>
+        <span className="proto-chip">EXIT {shownExit}</span>
       </div>
     </article>
   );
@@ -346,7 +395,16 @@ export function MeshScreen({
                 live={state.status === "connected" && state.traffic.activeNodeId === warpNode.id}
                 pingMs={state.status === "connected" && state.traffic.activeNodeId === warpNode.id ? state.traffic.pingMs : null}
                 country={state.status === "connected" && state.traffic.activeNodeId === warpNode.id ? state.traffic.country : null}
+                selectedCountry={state.settings.warpCountry}
+                pickerDisabled={
+                  updating ||
+                  state.status === "connecting" ||
+                  state.status === "disconnecting" ||
+                  actions.isPending("connect") ||
+                  actions.isPending("disconnect")
+                }
                 onSelect={() => handleSelect(warpNode.id)}
+                onPickCountry={(code) => void actions.updateSettings({ warpCountry: code })}
               />
             </div>
           ) : null}

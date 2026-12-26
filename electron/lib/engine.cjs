@@ -17,6 +17,9 @@ const {
   parseColo,
   parseAetherExit,
   aetherLogTail,
+  DEFAULT_WARP_COUNTRY,
+  WARP_COUNTRY_ERROR,
+  isWarpCountry,
 } = require("./aether.cjs");
 
 const READY_TIMEOUT_MS = 8000;
@@ -159,6 +162,10 @@ function buildConfig(node, settings = {}, options = {}) {
     // Without this rule its packets hit the TUN and loop right back to Aether.
     routeRules.push({ process_name: ["aether", "aether.exe"], outbound: "direct" });
   }
+  // LAN DNS (192.168.x.1) is a private IP, so without this rule it escaped
+  // direct through the ip_is_private rule and some Google/QUIC sites broke.
+  // hijack-dns hands port 53 to the DoH resolver above, which rides the proxy.
+  routeRules.push({ action: "hijack-dns", port: 53 });
   routeRules.push({ ip_is_private: true, outbound: "direct" });
 
   return {
@@ -234,6 +241,8 @@ class Engine {
     this.stopping = false;
     this.ready = false;
     this.warp = false;
+    this.exitCountry = null;
+    this.aetherListening = false;
     this.colo = null;
     this.country = null;
     this.aetherPort = null;
@@ -258,8 +267,10 @@ class Engine {
   async start(options) {
     const { node, settings } = options;
     const proxyOnly = options.proxyOnly ?? proxyOnlyMode();
-    await this.stop();
     const warp = node.kind === "warp";
+    const exitCountry = warp ? (options.exitCountry ?? settings?.warpCountry ?? DEFAULT_WARP_COUNTRY) : null;
+    if (warp && !isWarpCountry(exitCountry)) throw new Error(WARP_COUNTRY_ERROR);
+    await this.stop();
     const binary = findBinary();
     const aetherBinary = warp ? findAetherBinary() : null;
     const aetherPort = warp ? await pickFreePort() : null;
@@ -278,6 +289,8 @@ class Engine {
     this.stopping = false;
     this.ready = false;
     this.warp = warp;
+    this.exitCountry = exitCountry;
+    this.aetherListening = false;
     this.colo = null;
     this.country = null;
     this.aetherPort = warp ? aetherPort : null;
@@ -302,7 +315,7 @@ class Engine {
       const masqueConfig = masqueConfigPath(this.dataDir);
       const aether = spawn(
         aetherBinary,
-        buildAetherArgs({ port: aetherPort, configPath: masqueConfig }),
+        buildAetherArgs({ port: aetherPort, configPath: masqueConfig, country: exitCountry }),
         { cwd: aetherDir, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
       );
       this.aetherChild = aether;
@@ -359,7 +372,10 @@ class Engine {
           // Core is still booting.
         }
       }
-      if (warp && !socksReady) socksReady = await tcpReady(aetherPort);
+      // Aether binds its SOCKS port early, before the MASQUE tunnel is up, so
+      // a TCP connect lies. I wait for its "socks5 server listening" log line
+      // instead, which only shows once the exit is actually ready.
+      if (warp && !socksReady) socksReady = this.aetherListening;
       if (coreReady && socksReady) break;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
@@ -426,8 +442,11 @@ class Engine {
       const line = rawLine.trim();
       if (!line) continue;
       this.aetherLogBuffer = aetherLogTail(`${this.aetherLogBuffer}\n${line}`, 4000);
+      if (/socks5 server listening/i.test(line)) this.aetherListening = true;
       const exit = parseAetherExit(line);
-      if (exit && !this.stopping) {
+      // Ignore a rejected exit attempt for a different country than the pick.
+      const wrongCountry = Boolean(exit?.country && this.exitCountry && exit.country !== this.exitCountry);
+      if (exit && !this.stopping && !wrongCountry) {
         const coloChanged = Boolean(exit.colo) && exit.colo !== this.colo;
         const countryChanged = Boolean(exit.country) && exit.country !== this.country;
         if (coloChanged) this.colo = exit.colo;
@@ -532,6 +551,8 @@ class Engine {
     this.logBuffer = "";
     this.aetherLogBuffer = "";
     this.aetherLineBuffer = "";
+    this.exitCountry = null;
+    this.aetherListening = false;
     this.colo = null;
     this.country = null;
     this.aetherPort = null;

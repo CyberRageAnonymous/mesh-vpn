@@ -6,9 +6,10 @@ const os = require("node:os");
 const path = require("node:path");
 const { redact } = require("./redact.cjs");
 const { normalizeBuiltinNode } = require("./nodes.cjs");
+const { DEFAULT_WARP_COUNTRY, isWarpCountry } = require("./aether.cjs");
 
 const LOG_CAP = 200;
-const SETTINGS_KEYS = ["theme", "style", "autoConnect", "smartRoute", "autoFailover", "killSwitch", "dns"];
+const SETTINGS_KEYS = ["theme", "style", "autoConnect", "smartRoute", "autoFailover", "killSwitch", "dns", "warpCountry"];
 
 // My built-in free WARP node. Always first, never from a link or subscription.
 const BUILTIN_WARP_NODE = Object.freeze({
@@ -68,6 +69,7 @@ function defaults() {
       autoFailover: true,
       killSwitch: true,
       dns: "cloudflare",
+      warpCountry: DEFAULT_WARP_COUNTRY,
     },
     traffic: {
       status: "disconnected",
@@ -151,6 +153,7 @@ class AppStore {
         if (!["system", "dark", "light"].includes(settings.theme)) settings.theme = "system";
         if (!["lite", "glass"].includes(settings.style)) settings.style = "lite";
         if (!["cloudflare", "google"].includes(settings.dns)) settings.dns = "cloudflare";
+        if (!isWarpCountry(settings.warpCountry)) settings.warpCountry = DEFAULT_WARP_COUNTRY;
       }
       const traffic = { ...base.traffic };
       if (loaded.traffic && typeof loaded.traffic === "object") {

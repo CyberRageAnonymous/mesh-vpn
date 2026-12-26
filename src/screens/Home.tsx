@@ -71,6 +71,11 @@ export function HomeScreen({
       ? state.traffic.country
       : countryFromColo(state.traffic.colo)
     : null;
+  const warpTargetName = countryName(state.settings.warpCountry) ?? state.settings.warpCountry;
+  // While connected show the measured exit; idle shows the chosen WARP target.
+  const warpCountryText = connected && exitCountry
+    ? countryName(exitCountry) ?? exitCountry
+    : warpTargetName;
 
   // Smart Route with no live relay means WARP is what it fell back to.
   const sectionLabel = displayIsWarp
@@ -167,7 +172,7 @@ export function HomeScreen({
             </span>
             <span className="route-sub" style={{ display: "block" }}>
               {displayIsWarp
-                ? `Free WARP · gool MASQUE · no setup${colo ? ` · ${colo}` : ""}`
+                ? `Free WARP · gool MASQUE · ${warpCountryText}${colo ? ` · ${colo}` : ""}`
                 : `VLESS · WebSocket · TLS${colo ? ` · ${colo}` : ""}`}
             </span>
           </span>
@@ -224,7 +229,9 @@ export function HomeScreen({
               {connected
                 ? [exitCountry, state.traffic.colo].filter(Boolean).join(" · ") ||
                   "Waiting for route details"
-                : "Connect to see your exit country"}
+                : displayIsWarp
+                  ? `WARP set to ${warpTargetName}`
+                  : "Connect to see your exit country"}
             </span>
           </span>
         </div>

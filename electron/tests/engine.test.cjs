@@ -88,7 +88,10 @@ test("TUN config has the right inbound, TLS and DNS settings", () => {
   assert.equal(cfg.route.auto_detect_interface, true);
   assert.equal(cfg.route.find_process, undefined);
   assert.equal(cfg.inbounds.length, 1);
-  assert.deepEqual(cfg.route.rules, [{ ip_is_private: true, outbound: "direct" }]);
+  assert.deepEqual(cfg.route.rules, [
+    { action: "hijack-dns", port: 53 },
+    { ip_is_private: true, outbound: "direct" },
+  ]);
   assert.equal(cfg.experimental.clash_api.external_controller, "127.0.0.1:9099");
   assert.ok(cfg.experimental.clash_api.secret.length >= 16);
 });
@@ -108,7 +111,10 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   });
   assert.equal(relay.route.auto_detect_interface, true);
   assert.equal(relay.route.find_process, undefined);
-  assert.deepEqual(relay.route.rules, [{ ip_is_private: true, outbound: "direct" }]);
+  assert.deepEqual(relay.route.rules, [
+    { action: "hijack-dns", port: 53 },
+    { ip_is_private: true, outbound: "direct" },
+  ]);
 
   const warp = buildConfig(
     warpNode,
@@ -124,7 +130,8 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
     process_name: ["aether", "aether.exe"],
     outbound: "direct",
   });
-  assert.deepEqual(warp.route.rules[1], { ip_is_private: true, outbound: "direct" });
+  assert.deepEqual(warp.route.rules[1], { action: "hijack-dns", port: 53 });
+  assert.deepEqual(warp.route.rules[2], { ip_is_private: true, outbound: "direct" });
   const check = checkConfig(warp);
   assert.equal(check.ok, true, check.output);
 
@@ -137,6 +144,7 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   assert.equal(proxy.inbounds[0].listen_port, 17890);
   assert.equal(proxy.route.find_process, undefined);
   assert.equal(proxy.route.rules.some((rule) => rule.process_name), false);
+  assert.deepEqual(proxy.route.rules[0], { action: "hijack-dns", port: 53 });
   assert.equal(checkConfig(proxy).ok, true);
 });
 
@@ -248,14 +256,16 @@ test("WARP config routes through Aether SOCKS5 and passes sing-box check for TUN
 });
 
 test("Aether args, paths and WARP timeout match the contract", () => {
-  const args = buildAetherArgs({ port: 19876, configPath: "/tmp/mesh/aether/warp-masque.toml" });
+  const args = buildAetherArgs({ port: 19876, configPath: "/tmp/mesh/aether/warp-masque.toml", country: "GB" });
   assert.deepEqual(args, [
     "--gool",
     "--turbo",
     "-4",
     "--quick-reconnect",
     "--exit-loc",
-    "!IR",
+    "GB",
+    "--nat64",
+    "GB",
     "--bind",
     "127.0.0.1:19876",
     "--masque-config",
@@ -263,10 +273,17 @@ test("Aether args, paths and WARP timeout match the contract", () => {
     "--log-level",
     "info",
   ]);
+  const defaultArgs = buildAetherArgs({ port: 19876, configPath: "/tmp/mesh/aether/warp-masque.toml" });
+  assert.equal(defaultArgs[defaultArgs.indexOf("--exit-loc") + 1], "NL");
+  assert.equal(defaultArgs[defaultArgs.indexOf("--nat64") + 1], "NL");
   assert.equal(aetherDataDir("/tmp/mesh"), path.join("/tmp/mesh", "aether"));
   assert.equal(masqueConfigPath("/tmp/mesh"), path.join("/tmp/mesh", "aether", "warp-masque.toml"));
   assert.equal(WARP_READY_TIMEOUT_MS, 60000);
   assert.throws(() => buildAetherArgs({ port: 0, configPath: "x" }), /valid loopback SOCKS port/);
+  assert.throws(
+    () => buildAetherArgs({ port: 19876, configPath: "x", country: "DE" }),
+    /WARP exit country must be NL, GB, FI or US\./,
+  );
 });
 
 test("parses colo from Aether logs and redacts captured tails", () => {
@@ -296,4 +313,36 @@ test("parses colo from Aether logs and redacts captured tails", () => {
   assert.ok(!logs[0].message.includes(secret));
   assert.ok(!engine.aetherLogBuffer.includes(UUID));
   assert.ok(!aetherLogTail(`error ${UUID} ${secret}`, 200).includes(UUID));
+});
+
+test("WARP readiness comes from the Aether listener log line", async () => {
+  const engine = new Engine({ dataDir: os.tmpdir() });
+  assert.equal(engine.aetherListening, false);
+  engine.captureAetherOutput("[2026-12-26T11:29:21.788Z INFO  aether::socks] [+] socks5 server listening on 127.0.0.1:28271\n");
+  assert.equal(engine.aetherListening, true);
+});
+
+test("Aether exit logs for another country than the pick are ignored", () => {
+  const seen = [];
+  const engine = new Engine({
+    dataDir: os.tmpdir(),
+    onColo: (colo, country) => seen.push({ colo, country }),
+  });
+  engine.exitCountry = "NL";
+  engine.captureAetherOutput("[INFO aether::exitloc] [+] gool exit: 104.28.1.1, GB via LHR, 900ms to cloudflare, warp on\n");
+  assert.equal(engine.country, null);
+  assert.equal(engine.colo, null);
+  assert.deepEqual(seen, []);
+  engine.captureAetherOutput("[INFO aether::exitloc] [+] gool exit: 104.28.1.2, NL via AMS, 900ms to cloudflare, warp on\n");
+  assert.equal(engine.country, "NL");
+  assert.equal(engine.colo, "AMS");
+  assert.deepEqual(seen, [{ colo: "AMS", country: "NL" }]);
+});
+
+test("Engine start rejects an unsupported WARP exit country", async () => {
+  const engine = new Engine({ dataDir: os.tmpdir() });
+  await assert.rejects(
+    () => engine.start({ node: warpNode, settings: { warpCountry: "DE" } }),
+    /WARP exit country must be NL, GB, FI or US\./,
+  );
 });

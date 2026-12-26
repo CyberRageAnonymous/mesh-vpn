@@ -1,6 +1,11 @@
 // I map Cloudflare colo codes and raw country codes to something the UI
 // can show. Everything stays offline: no lookup services, no network.
 
+import type { WarpCountry } from "./types";
+
+// Ordered list for the built-in WARP exit picker.
+export const WARP_COUNTRIES: WarpCountry[] = ["NL", "GB", "FI", "US"];
+
 const CC_RE = /^[A-Z]{2}$/;
 
 let displayNames: Intl.DisplayNames | null = null;

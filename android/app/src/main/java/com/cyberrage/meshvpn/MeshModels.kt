@@ -47,6 +47,11 @@ data class MeshNode(
 // come from a link, a subscription or the manual form.
 const val WARP_NODE_ID = "aether-warp"
 
+val WARP_COUNTRIES = listOf("NL", "GB", "FI", "US")
+const val DEFAULT_WARP_COUNTRY = "NL"
+
+fun isWarpCountry(value: String?): Boolean = value != null && value in WARP_COUNTRIES
+
 fun builtinWarpNode(): MeshNode = MeshNode(
     id = WARP_NODE_ID,
     kind = "warp",
@@ -95,6 +100,7 @@ data class Settings(
     val autoFailover: Boolean = true,
     val killSwitch: Boolean = true,
     val dns: String = "cloudflare",
+    val warpCountry: String = DEFAULT_WARP_COUNTRY,
 ) {
     fun toJson(): JSONObject {
         val out = JSONObject()
@@ -105,6 +111,7 @@ data class Settings(
         out.put("autoFailover", autoFailover)
         out.put("killSwitch", killSwitch)
         out.put("dns", dns)
+        out.put("warpCountry", warpCountry)
         return out
     }
 }

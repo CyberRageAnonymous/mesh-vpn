@@ -38,6 +38,7 @@ export function buildDiagnostics(state: MeshState): string {
   lines.push(`  Auto Connect: ${state.settings.autoConnect ? "on" : "off"}`);
   lines.push(`  Kill Switch:  ${state.settings.killSwitch ? "on" : "off"}`);
   lines.push(`  DNS:          ${state.settings.dns === "cloudflare" ? "Cloudflare (1.1.1.1)" : "Google (8.8.8.8)"}`);
+  lines.push(`  WARP exit:    ${state.settings.warpCountry}`);
   lines.push("");
 
   lines.push("Traffic:");

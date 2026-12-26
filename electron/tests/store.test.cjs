@@ -24,6 +24,7 @@ test("defaults match the contract", () => {
   assert.equal(d.settings.killSwitch, true);
   assert.equal(d.settings.theme, "system");
   assert.equal(d.settings.dns, "cloudflare");
+  assert.equal(d.settings.warpCountry, "NL");
   assert.deepEqual(d.nodes, [BUILTIN_WARP_NODE]);
   assert.equal(d.activeNodeId, "aether-warp");
   assert.equal(d.traffic.totalUp, 0);
@@ -53,6 +54,7 @@ test("persists nodes, settings and totals but resets live state on load", (t) =>
   store.state.activeNodeId = "link-abc";
   store.state.settings.theme = "light";
   store.state.settings.smartRoute = false;
+  store.state.settings.warpCountry = "FI";
   store.state.traffic.status = "connected";
   store.state.traffic.totalUp = 1200;
   store.state.traffic.totalDown = 3400;
@@ -70,6 +72,7 @@ test("persists nodes, settings and totals but resets live state on load", (t) =>
   assert.equal(again.state.nodes[1].name, "Test Edge");
   assert.equal(again.state.settings.theme, "light");
   assert.equal(again.state.settings.smartRoute, false);
+  assert.equal(again.state.settings.warpCountry, "FI");
   assert.equal(again.state.activeNodeId, "link-abc");
   assert.equal(again.state.traffic.totalUp, 1200);
   assert.equal(again.state.traffic.totalDown, 3400);
@@ -146,6 +149,27 @@ test("old saved state migrates to vless relays and gets the built-in WARP node b
   assert.equal(store.state.activeNodeId, BUILTIN_WARP_NODE.id);
   assert.equal(store.state.health["aether-warp"], undefined);
   assert.equal(store.state.settings.smartRoute, false);
+  assert.equal(store.state.settings.warpCountry, "NL");
+});
+
+test("invalid saved warpCountry falls back to NL and keeps relays", (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(
+    path.join(dir, "state.json"),
+    JSON.stringify({
+      nodes: [
+        { id: "link-keep", kind: "vless", name: "Keep", address: "keep.example.com", port: 443, uuid: UUID, path: "/mesh", source: "manual", createdAt: 2 },
+      ],
+      settings: { warpCountry: "DE", smartRoute: false },
+    }),
+  );
+  const store = new AppStore({ dataDir: dir, platform: "linux", version: "0.1.0" });
+  store.load();
+  assert.equal(store.state.settings.warpCountry, "NL");
+  assert.equal(store.state.settings.smartRoute, false);
+  assert.equal(store.state.nodes.length, 2);
+  assert.equal(store.state.nodes[0].id, "aether-warp");
+  assert.equal(store.state.nodes[1].id, "link-keep");
 });
 
 test("rogue extra warp entries never duplicate the built-in node", (t) => {

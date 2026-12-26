@@ -6,8 +6,9 @@ import type {
   MeshState,
   NodeHealth,
   Subscription,
+  WarpCountry,
 } from "./types";
-import { countryFromColo } from "./countries";
+import { WARP_COUNTRIES, countryFromColo } from "./countries";
 
 // Fake host for browser preview (Vite dev / screenshots). Same JSON-RPC
 // shape as the real Electron/Android hosts; only used when window.MeshHost
@@ -17,6 +18,14 @@ type Emit = (event: unknown) => void;
 type RpcResponse = { ok: true; result: unknown } | { ok: false; error: string };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Where each WARP exit lands in the demo, with a plausible tunnel ping.
+const WARP_EXIT: Record<WarpCountry, { colo: string; pingMs: number }> = {
+  NL: { colo: "AMS", pingMs: 38 },
+  GB: { colo: "LHR", pingMs: 31 },
+  FI: { colo: "HEL", pingMs: 44 },
+  US: { colo: "IAD", pingMs: 88 },
+};
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -194,6 +203,7 @@ export function createMockHost(emit: Emit) {
       autoFailover: true,
       killSwitch: false,
       dns: "cloudflare",
+      warpCountry: "NL",
     },
     traffic: {
       status: "disconnected",
@@ -321,25 +331,27 @@ export function createMockHost(emit: Emit) {
             }
           }
           const isWarp = picked.kind === "warp";
+          const warpCountry = state.settings.warpCountry;
+          const warpExit = WARP_EXIT[warpCountry];
           state.activeNodeId = picked.id;
           setStatus("connecting");
           state.traffic.error = null;
-          pushLog("info", isWarp ? "Connecting via Aether WARP…" : `Connecting via ${picked.name}…`);
+          pushLog("info", isWarp ? `Connecting via Aether WARP (${warpCountry})…` : `Connecting via ${picked.name}…`);
           broadcast();
           const captured = picked;
           later(() => {
             setStatus("connected");
             state.traffic.activeNodeId = captured.id;
             state.traffic.connectedAt = Date.now();
-            state.traffic.colo = isWarp ? "FRA" : state.health[captured.id]?.colo ?? coloFor(captured);
+            state.traffic.colo = isWarp ? warpExit.colo : state.health[captured.id]?.colo ?? coloFor(captured);
             // Demo ping stands in for the real tunnel probe: WARP measures
             // through Aether, a relay starts with its last health latency.
-            state.traffic.pingMs = isWarp ? 38 : state.health[captured.id]?.latencyMs ?? null;
+            state.traffic.pingMs = isWarp ? warpExit.pingMs : state.health[captured.id]?.latencyMs ?? null;
             state.traffic.country = countryFromColo(state.traffic.colo);
             state.traffic.sessionUp = 0;
             state.traffic.sessionDown = 0;
             state.engine.note = isWarp ? "Aether WARP (free WARP)" : null;
-            pushLog("info", isWarp ? "Connected via Aether WARP (FRA)." : `Connected via ${captured.name} (${state.traffic.colo}).`);
+            pushLog("info", isWarp ? `Connected via Aether WARP (${warpExit.colo}, ${warpCountry}).` : `Connected via ${captured.name} (${state.traffic.colo}).`);
             broadcast();
             startTraffic();
           }, isWarp ? 650 : 900);
@@ -389,8 +401,46 @@ export function createMockHost(emit: Emit) {
           if (patch.dns !== undefined && patch.dns !== "cloudflare" && patch.dns !== "google") {
             return fail("DNS must be cloudflare or google.");
           }
+          if (
+            patch.warpCountry !== undefined &&
+            (typeof patch.warpCountry !== "string" || !WARP_COUNTRIES.includes(patch.warpCountry as WarpCountry))
+          ) {
+            return fail("WARP exit country must be NL, GB, FI or US.");
+          }
           state.settings = { ...state.settings, ...patch };
-          pushLog("info", "Settings updated.");
+          if (patch.warpCountry !== undefined) {
+            const country = patch.warpCountry;
+            const exit = WARP_EXIT[country];
+            const warpLive = state.traffic.status === "connected" && state.traffic.activeNodeId === warp.id;
+            if (warpLive) {
+              setStatus("connecting");
+              state.traffic.error = null;
+              pushLog("info", `Switching Aether WARP exit to ${country} (${exit.colo})…`);
+              broadcast();
+              later(() => {
+                // Skip if the user disconnected or picked another country.
+                if (
+                  state.traffic.status !== "connecting" ||
+                  state.traffic.activeNodeId !== warp.id ||
+                  state.settings.warpCountry !== country
+                ) return;
+                setStatus("connected");
+                state.traffic.colo = exit.colo;
+                state.traffic.pingMs = exit.pingMs;
+                state.traffic.country = country;
+                state.traffic.connectedAt = Date.now();
+                state.traffic.sessionUp = 0;
+                state.traffic.sessionDown = 0;
+                pushLog("info", `Aether WARP exit country set to ${country}. Reconnected via ${exit.colo}.`);
+                broadcast();
+                startTraffic();
+              }, 600);
+              return ok(snapshot());
+            }
+            pushLog("info", `Aether WARP exit country set to ${country}.`);
+          } else {
+            pushLog("info", "Settings updated.");
+          }
           broadcast();
           return ok(snapshot());
         }

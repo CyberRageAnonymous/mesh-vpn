@@ -121,6 +121,7 @@ class MeshStore(context: Context) {
         var autoFailover = base.autoFailover
         var killSwitch = base.killSwitch
         var dns = base.dns
+        var warpCountry = base.warpCountry
 
         if (obj.opt("theme") is String) theme = obj.optString("theme")
         if (obj.opt("style") is String) style = obj.optString("style")
@@ -129,10 +130,12 @@ class MeshStore(context: Context) {
         if (obj.opt("autoFailover") is Boolean) autoFailover = obj.optBoolean("autoFailover")
         if (obj.opt("killSwitch") is Boolean) killSwitch = obj.optBoolean("killSwitch")
         if (obj.opt("dns") is String) dns = obj.optString("dns")
+        if (obj.opt("warpCountry") is String) warpCountry = obj.optString("warpCountry")
 
         if (theme !in THEMES) theme = "system"
         if (style !in STYLES) style = "lite"
         if (dns !in DNS_CHOICES) dns = "cloudflare"
+        if (!isWarpCountry(warpCountry)) warpCountry = DEFAULT_WARP_COUNTRY
         state.settings = Settings(
             theme = theme,
             style = style,
@@ -141,6 +144,7 @@ class MeshStore(context: Context) {
             autoFailover = autoFailover,
             killSwitch = killSwitch,
             dns = dns,
+            warpCountry = warpCountry,
         )
     }
 

@@ -8,14 +8,15 @@ It has the same calm English UI on desktop and Android: Lite is the default flat
 
 ## What it does
 
-- Free built-in **Aether WARP** node: no account, no config, no relay, no extra helpers needed. It runs the official `CluvexStudio/Aether` CLI (`v2.5.0`) locally over the MASQUE carrier (gool: WireGuard inside MASQUE), dialing its hop through a public NAT64 so the exit IP is outside Iran. `--exit-loc !IR` refuses any tunnel that exits in Iran rather than leaking an IR exit.
-- Fast WARP path: the app skips Aether's interactive questions, keeps the WARP + gool identities and last gateway cache between runs, uses `--gool --turbo -4 --quick-reconnect --exit-loc !IR`, and boots Aether together with the local tunnel core so cached connects finish in a few seconds instead of re-registering and scanning every time. The first connect registers the gool identity once, and nested gool adds a little latency vs plain MASQUE for the foreign exit.
+- Free built-in **Aether WARP** node: no account, no config, no relay, no extra helpers needed. It runs the official `CluvexStudio/Aether` CLI (`v2.5.0`) locally over the MASQUE carrier (gool: WireGuard inside MASQUE), dialing its hop through a public NAT64. I offer four exits — Netherlands (NL, default), United Kingdom (GB), Finland (FI) and United States (US) — picked from the WARP card in the Mesh tab. Both `--exit-loc <CC>` and `--nat64 <CC>` use the pick, so Aether refuses any other country instead of leaking an IR exit or mislabeling a different exit. Changing the pick while WARP is live reconnects to the new country for real; otherwise it just saves for next time.
+- Fast WARP path: the app skips Aether's interactive questions, keeps the WARP + gool identities and last gateway cache between runs, uses `--gool --turbo -4 --quick-reconnect --exit-loc <CC> --nat64 <CC>` (the explicit NAT64 skips slow auto-probing), and waits for Aether's own `socks5 server listening` log line instead of an early TCP connect that lied about being ready. It boots Aether together with the local tunnel core so cached connects finish in a few seconds instead of re-registering and scanning every time. The first connect registers the gool identity once, and nested gool adds a little latency vs plain MASQUE for the foreign exit.
 - Runs a VLESS + WS + TLS relay on a Cloudflare Worker (`worker/`) for when you want your own edge.
 - Connects from desktop (Electron + sing-box) and Android (Xray-core via `libv2ray.aar` + `hev-socks5-tunnel.aar`). WARP is just another outbound behind the same TUN, kill switch, stats and logs.
 - Imports relays from a subscription URL, a `vless://` link, or manual entry.
 - Smart Route picks the fastest live relay, or falls back to Aether WARP when no relay is online. Auto failover moves between relays and WARP in both directions.
 - Health checks hit `https://<relay-host>:443/health?probe=1` and show latency/colo when available. WARP ping, colo and exit country come from a real Cloudflare trace request through the tunnel, plus Aether's exit log when it prints one.
-- Every connect fetches that trace through the live tunnel before the app says connected. If no traffic passes it stops with a clear error instead of hanging on a fake connected state. While WARP is live, monitor ticks probe again and 3 failures in a row count as a drop.
+- Every connect fetches that trace through the live tunnel before the app says connected. For WARP the trace's `loc` has to match the picked exit country, or connect fails with `Aether WARP exited in <actual> instead of <expected>.`. If no traffic passes it stops with `The tunnel started but no traffic passed through it.` instead of hanging on a fake connected state. While WARP is live, monitor ticks probe again, wrong-country probes count as failures too, and 3 failures in a row count as a drop.
+- DNS stays inside the tunnel: desktop sing-box hijacks port 53 before its private-IP direct rule, so router/LAN DNS goes to the remote DoH resolver through the proxy instead of escaping direct (that leak was what broke some Google sites on the NL exit). Android WARP lets UDP reach Aether for QUIC and calls while VLESS relays keep the TCP-only UDP block, and Xray's port 53 rule still sends DNS to its remote DoH resolver over the tunnel.
 - Two looks, same English layout: Lite is the default (flat, no blur/glow/motion); Liquid Glass is opt-in in Settings.
 - Redacts UUIDs, subscription URLs, and tokens from logs. No analytics, no telemetry.
 
@@ -94,7 +95,7 @@ The APK lands at `android/app/build/outputs/apk/debug/app-debug.apk`.
 Notes:
 
 - `npm run fetch:aether:android` drops the pinned Aether `v2.5.0` binary into `android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaether.so` with its licenses in `assets/aether/LICENSES/`. CI runs this automatically. The binaries are gitignored, so a fresh local checkout needs the fetch step first. It adds roughly 60 MB to the debug APK because native libs are kept uncompressed for sideloading.
-- On Android, Aether runs from `nativeLibraryDir` as `libaether.so` with the same gool / `!IR` flags, serves a local SOCKS5 port only when the exit is outside Iran, and Xray's `proxy` outbound points at it. The three state files (`warp-masque.toml`, `warp-masque-lastconn.toml`, `warp-masque-gool.toml`) live in the app's private `files/aether/` folder.
+- On Android, Aether runs from `nativeLibraryDir` as `libaether.so` with the same `--exit-loc <CC> --nat64 <CC>` flags, serves a local SOCKS5 port only when the exit matches the picked country, and Xray's `proxy` outbound points at it. The three state files (`warp-masque.toml`, `warp-masque-lastconn.toml`, `warp-masque-gool.toml`) live in the app's private `files/aether/` folder.
 - `npm run sync:android` copies `dist/` into `android/app/src/main/assets/www/` (the WebView loads the same UI bundle).
 - Android uses a `VpnService`-based tunnel. The first connect asks for VPN permission. You need an emulator or a physical device. The Aether path execs the bundled native binary, so test that on your device before relying on it.
 - The engine is Xray-core (`libv2ray.aar`) plus `hev-socks5-tunnel.aar` in `android/app/libs/`.
@@ -157,7 +158,7 @@ The Worker subscription endpoint (`GET /sub?token=...`) returns base64 text with
 | Command | What it covers | Current result |
 |---|---|---|
 | `npm run build:ui` | TypeScript check + Vite production build | passes locally |
-| `npm run test:desktop` | Desktop node parsing, engine config, controller, probe, store, redaction | 94 tests (93 pass, 1 skipped without the Aether binary locally) |
+| `npm run test:desktop` | Desktop node parsing, engine config, controller, probe, store, redaction | 102 tests (101 pass, 1 skipped without the Aether binary locally) |
 | `cd worker && npm test` | Worker unit tests (config, landing, sub, vless header parsing) | 21 tests pass |
 | `cd worker && npm run test:e2e` | Real wrangler dev + sing-box end-to-end (needs `resources/bin/sing-box`) | passes locally when core is present |
 | `cd worker && npm run typecheck` | Worker TypeScript check | passes locally |
