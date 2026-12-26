@@ -1,5 +1,14 @@
 # Release notes
 
+## Unreleased
+
+- Lite is the default visual style now: flat surfaces, no blur, glow or motion, easier on weak phones. Liquid Glass is opt-in from Settings (`settings.style: "glass"`).
+- Real ping and exit country flag: after the engine starts, the app fetches Cloudflare's trace page through the tunnel before saying connected. That round trip is the ping, and the trace's `loc` / `colo` feed the flag, country and colo shown in the UI.
+- No more "connected but dead": if the trace fails all retries, I stop the engine and show a clear error. While WARP is live, every monitor tick probes the tunnel again, and 3 failed ticks in a row count as a drop and follow the failover rules.
+- Desktop WARP TUN fix: sing-box now binds outbound sockets to the default interface and routes Aether's own process traffic direct, so the WARP upstream no longer loops back into the TUN. TUN mode also adds a hidden loopback mixed inbound for the trace probe.
+- Android Xray DNS fix: IPv4-only queries (`queryStrategy: "UseIPv4"`) and IP-literal DoH endpoints (`1.1.1.1` / `8.8.8.8`), so DNS no longer tries to resolve itself before the tunnel is up, and IPv6 literals fail fast under Aether WARP.
+- Windows Aether unpack fix: PE header check now accepts normal `MZ` executables instead of only a two-byte match.
+
 ## v0.1.0 (2026-12-25)
 
 First public cut of Mesh VPN.
@@ -8,8 +17,8 @@ What shipped:
 
 - Built-in free Aether WARP node: no account, link, or setup needed. It uses the pinned `CluvexStudio/Aether` v2.5.0 engine over the MASQUE carrier (gool: WireGuard inside MASQUE via NAT64) behind the same local tunnel core, so WARP exits outside Iran and `--exit-loc !IR` refuses any IR exit. The WARP + gool identities and last good gateway are kept between runs for fast reconnects.
 - Smart Route now picks the fastest live relay if you have one, and falls back to Aether WARP otherwise. Auto failover moves between relays and WARP in both directions.
-- Desktop app (Electron + sing-box + bundled Aether) with a calmer, lighter Liquid Glass UI.
-- Android app (WebView UI + VpnService tunnel using `libv2ray.aar`, `hev-socks5-tunnel.aar`, and the bundled Aether binary).
+- Desktop app: Electron + sing-box + bundled Aether, with the Liquid Glass UI.
+- Android app: WebView UI + VpnService tunnel (`libv2ray.aar`, `hev-socks5-tunnel.aar`, bundled Aether).
 - Cloudflare Worker relay with VLESS + WebSocket + TLS, `/health`, `/sub`, and a plain landing page.
 - Relay import from subscription URL, `vless://` link, or manual details.
 - Health checks and traffic/session stats for relays; WARP location comes from Aether's exit log.
@@ -20,4 +29,4 @@ Notes:
 
 - No relays are bundled. Aether WARP works without any, and you can still deploy your own Worker and import your subscription/link.
 - The Aether binary (AGPL-3.0) is downloaded during builds and shipped with its license files, not committed to the repo.
-- This is a 0.1.0 release, so expect rough edges. The contract in `docs/CONTRACT.md` is the source of truth for host/UI behavior.
+- This is a 0.1.0 release, so expect rough edges. See `docs/CONTRACT.md` for the exact host/UI wiring.

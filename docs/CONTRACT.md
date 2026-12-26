@@ -1,16 +1,17 @@
 # Mesh VPN — internal build contract
 
-This is the single source of truth for the UI, Electron shell, Android shell and Worker.
-Keep names in sync. If something has to change, say so in the team room before editing.
+Notes I keep in sync across the UI, Electron, Android and Worker. If I rename
+something, update all four.
 
 ## Identity
 
 - App name: **Mesh VPN** (short brand in UI: `MESH`).
 - Package / app id: `com.cyberrage.meshvpn`.
 - Version: `0.1.0` (versionCode 1).
-- UI language: **English only**. Dark is the default theme; Light and System also work.
-- All comments, docs, release notes and the README are written like the repo owner wrote
-  them. First person, short sentences, no corporate filler, no "as an AI".
+- UI language: **English only**. Dark is the default color theme; Light and System also work.
+  **Lite** is the default visual style (flat surfaces, no blur/glow/motion, cheap on weak
+  phones); **Liquid Glass** is opt-in via `settings.style`.
+- Comments and docs stay short and first person.
 
 ## Host bridge protocol (UI ⇄ Electron / Android)
 
@@ -32,7 +33,7 @@ Methods:
 | method | params | result |
 |---|---|---|
 | `getState` | `{}` | `MeshState` |
-| `connect` | `{ nodeId?: string }` | `MeshState` (returns once connecting/connected; final state arrives via events) |
+| `connect` | `{ nodeId?: string }` | `MeshState` (waits for engine start + tunnel verification, so it returns `connected` or `error`) |
 | `disconnect` | `{}` | `MeshState` |
 | `selectNode` | `{ nodeId: string }` | `MeshState` (turns Smart Route off; no-op if already selected) |
 | `updateSettings` | `{ patch: Partial<Settings> }` | `MeshState` |
@@ -50,9 +51,8 @@ Events:
 - `{ "type": "state", "state": MeshState }`
 - `{ "type": "toast", "message": string, "tone": "info" | "success" | "error" }` (optional)
 
-The page must work in a plain browser too (Vite dev / screenshots): if `window.MeshHost`
-is missing, use the built-in demo host (mock nodes, simulated traffic) with the exact same
-protocol. Never ship fake nodes through the real host.
+Browser preview uses the demo host (mock nodes, simulated traffic) so I can work on the
+UI without a tunnel. Real hosts never get fake nodes.
 
 ## State shape
 
@@ -60,6 +60,7 @@ protocol. Never ship fake nodes through the real host.
 type NodeStatus = "unknown" | "checking" | "online" | "offline";
 type ConnectionStatus = "disconnected" | "connecting" | "connected" | "disconnecting" | "error";
 type ThemeSetting = "system" | "dark" | "light";
+type StyleSetting = "lite" | "glass";
 type DnsSetting = "cloudflare" | "google";
 
 type EngineKind = "vless" | "warp";
@@ -91,6 +92,7 @@ interface NodeHealth {
 
 interface Settings {
   theme: ThemeSetting;
+  style: StyleSetting;        // "lite" default, or "glass" for Liquid Glass
   autoConnect: boolean;       // connect on next launch if a node exists
   smartRoute: boolean;        // connect to the fastest live relay, switch automatically
   autoFailover: boolean;      // if the live relay dies, move to the next live relay
@@ -109,7 +111,9 @@ interface TrafficStats {
   totalUp: number;             // bytes, persisted
   totalDown: number;           // bytes, persisted
   error: string | null;
-  colo: string | null;
+  colo: string | null;         // Cloudflare colo code when known, e.g. "FRA" or "LHR"
+  pingMs: number | null;       // real live tunnel ping; null when idle or not measured yet
+  country: string | null;      // exit country code (ISO alpha-2, e.g. "GB") when known
 }
 
 interface LogEntry {
@@ -144,6 +148,12 @@ interface MeshState {
 
 Manual node input: `{ name, address, port, uuid, path, host?, sni? }` — missing host/sni
 default to `address`; missing path defaults to `/mesh`; port defaults to `443`.
+
+Settings validation on both hosts: `theme` is `system | dark | light` (default `system`),
+`style` is `lite | glass` (default `lite`), `dns` is `cloudflare | google`. Old saved
+state without `style` loads as `lite`. `updateSettings` rejects bad values with a clear
+English error. Only settings, nodes, subscriptions, logs and traffic totals persist;
+live traffic fields (`pingMs`, `country`, `colo`, status, timers) reset on load.
 
 ## VLESS share links
 
@@ -198,10 +208,40 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   reporting connected (up to 60s for a first scan). On stop kill Aether and keep the
   identity files.
 - If Aether exits or its SOCKS listener disappears while live, treat it as an engine drop
-  and follow the failover rules below. Parse `via <COLO>` from Aether's exit-location log
-  line (`gool exit: <ip>, <CC> via <COLO>` matches our regex) and set `traffic.colo` while
-  WARP is live when available.
+  and follow the failover rules below. Parse Aether's exit-location log line
+  (`gool exit: <ip>, <CC> via <COLO>`) and set `traffic.colo` and `traffic.country` while
+  WARP is live when available. Keep `parseColo` working for the `via <COLO>` form.
+- WARP has no HTTP health entry, but it still gets a real ping. Right after the engine
+  reports ready (and on each ~30s monitor tick while live) the host sends a small HTTPS
+  request through the tunnel to `https://www.cloudflare.com/cdn-cgi/trace` (6s timeout)
+  and stores the full round-trip time in `traffic.pingMs`. The trace body's `loc=<CC>`
+  and `colo=<COLO>` also fill `traffic.country` / `traffic.colo` when present. Both
+  hosts probe through a loopback mixed/SOCKS inbound that goes out through the live
+  tunnel (desktop `engine.probePort`; Android Xray's local SOCKS inbound). The first
+  successful probe is required before reporting `connected`; see Connectivity
+  verification below.
+- While WARP is live, a failed monitor probe keeps the last ping/country/colo and bumps
+  a failure counter. Any good probe resets it. Three failed ticks in a row count as a
+  drop: stop the engine, log `Aether WARP stopped passing traffic.`, reset the live
+  traffic fields and follow the failover rules.
 - A missing Aether binary is a normal connect error, never a crash.
+
+## Connectivity verification (both hosts)
+
+- An engine reporting ready is not enough to call the tunnel connected. The host sends
+  the Cloudflare trace request (`https://www.cloudflare.com/cdn-cgi/trace`, 6s timeout)
+  through the local tunnel inbound right after the engine starts, up to 3 attempts
+  (~700ms apart).
+- Only after a probe succeeds may the host set status `connected`, `engine.ready = true`
+  and start the monitor. That probe sets `traffic.pingMs`, `traffic.country` and
+  `traffic.colo` from the trace result (plus any Aether exit log values already seen).
+- If every attempt fails, stop the engine and return a connect error with the exact
+  message `The tunnel started but no traffic passed through it.`. Status becomes `error`,
+  live traffic fields reset to null, and this is treated like an engine-start failure
+  (no failover; keep the selected node).
+- Desktop engines expose `probePort`: in TUN mode a hidden loopback mixed inbound on a
+  free port, in proxy-only mode the existing mixed inbound port. Packaging/old fake
+  engines without `probePort` fail verification cleanly.
 
 ## Relay behavior (both hosts)
 
@@ -219,12 +259,24 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 - `testNodes`: probe only `kind: "vless"` nodes; WARP stays untouched. Logs count relays
   only.
 - While connected, every ~30s re-test the live relay (and alternates when Smart Route is
-  on). Skip the HTTP probe while the live node is WARP; Aether's own reconnect and the
-  engine drop callback cover it. If the live relay drops and `autoFailover` is on,
-  connect to the next fastest online relay, or to WARP if no relay answers. If WARP drops
-  and `autoFailover` is on, test relays and switch to the fastest online relay; if none
-  answers, land in error. Failover still respects the 60s window / 3-drop limit. Log the
-  switch.
+  on). On a live relay, refresh `traffic.pingMs` from the health probe's `latencyMs` and
+  `traffic.colo` from its `colo`. While the live node is WARP, skip the HTTP relay probe
+  and run the WARP tunnel probe above; 3 failed ticks in a row count as a drop. If the
+  live relay drops and `autoFailover` is on, connect to the next fastest online relay, or
+  to WARP if no relay answers. If WARP drops and `autoFailover` is on, test relays and
+  switch to the fastest online relay; if none answers, land in error. Failover still
+  respects the 60s window / 3-drop limit. Log the switch.
+- Real ping and exit country:
+  - `traffic.pingMs` is always measured, never a placeholder. On connect it comes from
+    the post-connect tunnel trace probe (both relays and WARP); a live relay refreshes it
+    from each health probe's `latencyMs`, and live WARP refreshes it with each successful
+    tunnel probe. Failed WARP probes keep the previous value.
+  - `traffic.country` is the ISO alpha-2 exit country. Hosts fill it for WARP from
+    Aether's `gool exit` line or the trace probe's `loc`. Relays may leave it null; the
+    UI falls back to mapping `traffic.colo` through a built-in Cloudflare colo → country
+    table (e.g. `FRA` → `DE`, `LHR` → `GB`). `traffic.pingMs`, `traffic.country` and
+    `traffic.colo` reset to null whenever the tunnel disconnects, errors, starts
+    connecting or switches node.
 - Health test: request `https://<address>:<port>/health?probe=1` with a 6s timeout.
   `latencyMs` is the rounded round-trip time, `colo` comes from JSON (`colo`). A node is
   online only on HTTP 200 with `ok: true`.
@@ -233,13 +285,18 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     when `MESH_PROXY_ONLY=1`). Clash API on 127.0.0.1:9099 supplies traffic totals.
     WARP mode adds the bundled Aether process and routes the `proxy` outbound through
     its local SOCKS5 port (random free loopback port); `MESH_PROXY_ONLY=1` also works
-    with WARP.
+    with WARP. TUN mode adds a hidden loopback mixed inbound on a free port for the
+    tunnel probe. `route.auto_detect_interface` is on, and WARP TUN also sets
+    `route.find_process` plus a first rule sending `process_name` `aether`/`aether.exe`
+    to `direct`, so Aether's own upstream packets never loop back into the TUN.
   - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`. WARP
     runs `libaether.so` from `applicationInfo.nativeLibraryDir` with the same flags
     (`--gool --turbo -4 --quick-reconnect --exit-loc !IR --bind
     127.0.0.1:<aetherPort> --masque-config <filesDir>/aether/warp-masque.toml
     --log-level info`) and points the Xray `proxy` outbound at its loopback SOCKS5 port.
-    Config and identities live in `<filesDir>/aether/`.
+    Config and identities live in `<filesDir>/aether/`. Xray DNS uses
+    `queryStrategy: "UseIPv4"` with IP-literal DoH URLs (`https://1.1.1.1/dns-query` /
+    `https://8.8.8.8/dns-query`), and Xray's loopback SOCKS inbound is the probe target.
   - `engine.note` is `"Aether WARP (free WARP)"` while connected through WARP (plus
     `" · local proxy"` on desktop proxy-only), otherwise null or the existing proxy note.
 - Never log UUIDs, full subscription URLs, or tokens. Diagnostics redact them. Also
@@ -247,7 +304,7 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 
 ## Worker HTTP surface
 
-- `GET /` → harmless glassy landing page (`200 text/html`), never hints at a proxy.
+- `GET /` → harmless landing page (`200 text/html`), never hints at a proxy.
 - `GET /health` → `{ "ok": true, "service": "mesh-edge", "colo": "FRA", "ts": 123, "v": "0.1.0" }`
   with `access-control-allow-origin: *`.
 - `GET /sub?token=<SUB_TOKEN>` → base64 VLESS links (one per user UUID). `401` on bad token.
@@ -278,10 +335,10 @@ Subscription is served from `/sub`; the WS endpoint path is `/mesh` by default.
   `android/app/src/main/assets/www/` by `scripts/sync-android.mjs`.
 - Desktop bundles UI from `dist/`; resources live in `resources/`.
 
-## Paths / ownership
+## Where things live
 
-- `src/**`, `index.html`, `vite.config.ts`, `tsconfig.json` → UI teammate.
-- `electron/**`, `electron-builder.yml`, `scripts/fetch-core.mjs`, `scripts/fetch-aether.mjs`, desktop tests → desktop teammate.
-- `android/**`, `scripts/sync-android.mjs` → Android teammate.
-- `worker/**` → worker teammate.
-- `package.json`, `docs/CONTRACT.md`, `resources/brand/**`, README and release files → leader.
+- UI: `src/**`, `index.html`, `vite.config.ts`, `tsconfig.json`
+- Desktop: `electron/**`, `electron-builder.yml`, `scripts/fetch-core.mjs`, `scripts/fetch-aether.mjs`, desktop tests
+- Android: `android/**`, `scripts/sync-android.mjs`
+- Worker: `worker/**`
+- Shared: `package.json`, `docs/CONTRACT.md`, `resources/brand/**`, README and release files

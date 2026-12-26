@@ -1,4 +1,4 @@
-// Shapes straight from docs/CONTRACT.md. Keep these in sync with the hosts.
+// State shapes; keep in sync with both hosts.
 
 export type NodeStatus = "unknown" | "checking" | "online" | "offline";
 export type ConnectionStatus =
@@ -8,14 +8,17 @@ export type ConnectionStatus =
   | "disconnecting"
   | "error";
 export type ThemeSetting = "system" | "dark" | "light";
+// "lite" is the flat, cheap-to-paint default for weaker phones; "glass" turns
+// the full Liquid Glass blur, glow and motion back on.
+export type StyleSetting = "lite" | "glass";
 export type DnsSetting = "cloudflare" | "google";
 export type Platform = "android" | "linux" | "windows" | "macos" | "web";
 export type NodeKind = "vless" | "warp";
 
 export interface MeshNode {
   id: string;
-  // "vless" is an edge relay the user imported. "warp" is the built-in free
-  // Aether WARP node; its relay fields stay empty and it cannot be removed.
+  // "vless" = imported relay. "warp" = built-in free Aether WARP; relay
+  // fields stay empty and it cannot be removed.
   kind: NodeKind;
   name: string;
   address: string;
@@ -41,6 +44,7 @@ export interface NodeHealth {
 
 export interface Settings {
   theme: ThemeSetting;
+  style: StyleSetting;
   autoConnect: boolean;
   smartRoute: boolean;
   autoFailover: boolean;
@@ -60,6 +64,10 @@ export interface TrafficStats {
   totalDown: number;
   error: string | null;
   colo: string | null;
+  // Real round-trip latency for the live tunnel (ms) and the exit country
+  // (ISO alpha-2). Both reset when disconnected.
+  pingMs: number | null;
+  country: string | null;
 }
 
 export interface LogEntry {

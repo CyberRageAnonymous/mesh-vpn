@@ -25,9 +25,8 @@ interface VpnConsentHost {
     fun requestVpnConsent(): CompletableFuture<Boolean>
 }
 
-// MeshController owns all Mesh state on Android. Every state change runs on
-// one worker thread, which keeps the Android port close to the desktop
-// controller without any lock-heavy mutation paths.
+// All Android state lives here, mutated on one worker thread so I don't need
+// locks everywhere. Keeps the Android port close to the desktop controller.
 class MeshController(private val app: Application) : EngineBus.Listener {
     private data class EngineStartResult(val ok: Boolean, val message: String?)
 
@@ -62,6 +61,10 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     private var monitorFuture: ScheduledFuture<*>? = null
     private val monitorQueued = AtomicBoolean(false)
     private var failoverTimes: MutableList<Long> = ArrayList()
+    private var tunnelProbeFailures = 0
+    private val tunnelProbeFailureLimit = 3
+    private var pendingColo: String? = null
+    private var pendingCountry: String? = null
 
     private var dirty = false
     private var saveScheduled = false
@@ -280,6 +283,13 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             }
             next = next.copy(theme = theme)
         }
+        if (patch.has("style")) {
+            val style = patch.opt("style")
+            if (style !is String || style !in MeshStore.STYLES) {
+                throw MeshException("Style must be lite or glass.")
+            }
+            next = next.copy(style = style)
+        }
         if (patch.has("dns")) {
             val dns = patch.opt("dns")
             if (dns !is String || dns !in setOf("cloudflare", "google")) {
@@ -496,7 +506,12 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             state.activeNodeId = state.nodes.firstOrNull()?.id
         }
         if (state.traffic.activeNodeId == nodeId) {
-            state.traffic = state.traffic.copy(activeNodeId = null)
+            state.traffic = state.traffic.copy(
+                activeNodeId = null,
+                colo = null,
+                pingMs = null,
+                country = null,
+            )
             if (state.status == "connected") {
                 state.status = "disconnected"
                 state.traffic = state.traffic.copy(status = "disconnected")
@@ -594,7 +609,10 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         if (health.status == "online") {
             val current = state.traffic.activeNodeId
             if (current != null && current == health.nodeId) {
-                state.traffic = state.traffic.copy(colo = health.colo ?: state.traffic.colo)
+                state.traffic = state.traffic.copy(
+                    colo = health.colo ?: state.traffic.colo,
+                    pingMs = health.latencyMs ?: state.traffic.pingMs,
+                )
             }
         }
     }
@@ -695,6 +713,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
     private fun startEngineFor(node: MeshNode, resetFailover: Boolean, interactive: Boolean): Boolean {
         stopMonitor()
+        tunnelProbeFailures = 0
+        pendingColo = null
+        pendingCountry = null
         state.activeNodeId = node.id
         state.status = "connecting"
         state.traffic = state.traffic.copy(
@@ -707,6 +728,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             sessionDown = 0,
             error = null,
             colo = null,
+            pingMs = null,
+            country = null,
         )
         engineReady = false
         state.engine = EngineInfo("tun", false, null)
@@ -726,6 +749,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 downBps = 0,
                 error = message,
                 colo = null,
+                pingMs = null,
+                country = null,
             )
             engineReady = false
             state.engine = EngineInfo("tun", false, null)
@@ -735,12 +760,51 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             return false
         }
 
+        // The core being up is not enough. I send a real trace request
+        // through the tunnel before saying connected.
+        val probe = verifyTunnel()
+        if (probe == null) {
+            safeStopEngine()
+            tunnelProbeFailures = 0
+            pendingColo = null
+            pendingCountry = null
+            val message = "The tunnel started but no traffic passed through it."
+            state.status = "error"
+            state.traffic = state.traffic.copy(
+                status = "error",
+                activeNodeId = null,
+                connectedAt = null,
+                upBps = 0,
+                downBps = 0,
+                error = message,
+                colo = null,
+                pingMs = null,
+                country = null,
+            )
+            engineReady = false
+            state.engine = EngineInfo("tun", false, null)
+            addLog("error", "Could not connect to ${node.name}: $message")
+            commit()
+            persistNow()
+            return false
+        }
+
+        tunnelProbeFailures = 0
+        val isWarp = node.kind == "warp"
         engineReady = true
-        state.engine = if (node.kind == "warp") {
+        state.engine = if (isWarp) {
             EngineInfo("tun", true, "Aether WARP (free WARP)")
         } else {
             EngineInfo("tun", true, null)
         }
+        val exitColo = if (isWarp) {
+            pendingColo ?: probe.colo
+        } else {
+            state.health[node.id]?.colo ?: probe.colo
+        }
+        val exitCountry = probe.country ?: if (isWarp) pendingCountry else null
+        pendingColo = null
+        pendingCountry = null
         state.status = "connected"
         state.traffic = state.traffic.copy(
             status = "connected",
@@ -751,7 +815,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             sessionUp = 0,
             sessionDown = 0,
             error = null,
-            colo = state.health[node.id]?.colo,
+            colo = exitColo,
+            pingMs = probe.pingMs,
+            country = exitCountry,
         )
         if (resetFailover) failoverTimes.clear()
         lastTrafficPollMs = 0L
@@ -759,6 +825,29 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         commit()
         startMonitor()
         return true
+    }
+
+    private fun verifyTunnel(): TunnelProbe? {
+        val attempts = 3
+        for (attempt in 0 until attempts) {
+            val port = MeshVpnService.activeSocksPort
+            if (port in 1..65535) {
+                try {
+                    return probeTunnel(port)
+                } catch (_: Throwable) {
+                    // Tunnel may still be warming up. Try again.
+                }
+            }
+            if (attempt < attempts - 1) {
+                try {
+                    Thread.sleep(700)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+            }
+        }
+        return null
     }
 
     private fun startEngineBlocking(node: MeshNode, interactive: Boolean): EngineStartResult {
@@ -898,9 +987,17 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     private fun doDisconnect(): JSONObject {
         val serviceRunning = synchronized(engineLock) { serviceActive }
         val running = engineReady || MeshVpnService.engineAlive || serviceRunning
+        tunnelProbeFailures = 0
+        pendingColo = null
+        pendingCountry = null
         if (state.status == "disconnected" && !running) {
             state.status = "disconnected"
-            state.traffic = state.traffic.copy(status = "disconnected")
+            state.traffic = state.traffic.copy(
+                status = "disconnected",
+                colo = null,
+                pingMs = null,
+                country = null,
+            )
             commit()
             return snapshot()
         }
@@ -921,6 +1018,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             sessionDown = 0,
             error = null,
             colo = null,
+            pingMs = null,
+            country = null,
         )
         engineReady = false
         state.engine = EngineInfo("tun", false, null)
@@ -932,6 +1031,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
     private fun failToError(message: String) {
         stopMonitor()
+        tunnelProbeFailures = 0
+        pendingColo = null
+        pendingCountry = null
         if (state.settings.killSwitch && synchronized(engineLock) { serviceActive }) {
             blockServiceInPlace()
         } else {
@@ -946,6 +1048,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             downBps = 0,
             error = message,
             colo = null,
+            pingMs = null,
+            country = null,
         )
         engineReady = false
         state.engine = EngineInfo("tun", false, null)
@@ -954,9 +1058,14 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun handleEngineExit(rawMessage: String) {
-        if (state.status != "connected" && state.status != "connecting") return
+        // While connecting, verifyTunnel decides the result. Reacting to a
+        // drop here too would start a failover that the connect path overwrites.
+        if (state.status != "connected") return
         if (isPendingStart()) return
         stopMonitor()
+        tunnelProbeFailures = 0
+        pendingColo = null
+        pendingCountry = null
         engineReady = false
         state.engine = EngineInfo("tun", false, null)
 
@@ -973,7 +1082,13 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 "Tunnel dropped.",
             )
         }
-        state.traffic = state.traffic.copy(colo = null, upBps = 0, downBps = 0)
+        state.traffic = state.traffic.copy(
+            colo = null,
+            pingMs = null,
+            country = null,
+            upBps = 0,
+            downBps = 0,
+        )
         if (failedNode?.kind == "warp") {
             addLog("warn", "Aether WARP dropped: $message")
         } else {
@@ -999,6 +1114,12 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         val failedNode = findNode(failedId)
         val previousConnectedAt = state.traffic.connectedAt
         val previousLiveId = state.traffic.activeNodeId
+        val previousColo = state.traffic.colo
+        val previousPingMs = state.traffic.pingMs
+        val previousCountry = state.traffic.country
+        tunnelProbeFailures = 0
+        pendingColo = null
+        pendingCountry = null
         state.status = "connecting"
         state.traffic = state.traffic.copy(
             status = "connecting",
@@ -1007,6 +1128,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             upBps = 0,
             downBps = 0,
             colo = null,
+            pingMs = null,
+            country = null,
             error = null,
         )
         engineReady = false
@@ -1047,6 +1170,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                         status = "connected",
                         activeNodeId = current.id,
                         connectedAt = previousConnectedAt,
+                        colo = previousColo,
+                        pingMs = previousPingMs,
+                        country = previousCountry,
                         error = null,
                     )
                     engineReady = true
@@ -1083,6 +1209,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 connectedAt = null,
                 error = error,
                 colo = null,
+                pingMs = null,
+                country = null,
             )
             engineReady = false
             state.engine = EngineInfo("tun", false, null)
@@ -1131,7 +1259,38 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         if (state.status != "connected" || !engineReady) return
         val liveId = state.traffic.activeNodeId
         val live = findNode(liveId) ?: return
-        if (live.kind == "warp") return
+        if (live.kind == "warp") {
+            // WARP has no HTTP health endpoint, so I fetch the Cloudflare trace
+            // page through the live tunnel to check real traffic.
+            val probe = try {
+                probeTunnel(MeshVpnService.activeSocksPort)
+            } catch (_: Throwable) {
+                null
+            }
+            if (probe != null) {
+                tunnelProbeFailures = 0
+                state.traffic = state.traffic.copy(
+                    pingMs = probe.pingMs,
+                    country = probe.country ?: state.traffic.country,
+                    colo = probe.colo ?: state.traffic.colo,
+                )
+                commit()
+                return
+            }
+            tunnelProbeFailures += 1
+            addLog(
+                "warn",
+                "WARP tunnel check failed ($tunnelProbeFailures/$tunnelProbeFailureLimit).",
+            )
+            if (tunnelProbeFailures < tunnelProbeFailureLimit) {
+                commit()
+                return
+            }
+            addLog("warn", "Aether WARP stopped passing traffic.")
+            safeStopEngine()
+            handleEngineExit("Aether WARP stopped passing traffic.")
+            return
+        }
         val health = try {
             probeNode(live)
         } catch (err: Throwable) {
@@ -1146,7 +1305,10 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         }
         state.health[live.id] = health
         if (health.status == "online") {
-            if (health.colo != null) state.traffic = state.traffic.copy(colo = health.colo)
+            state.traffic = state.traffic.copy(
+                colo = health.colo ?: state.traffic.colo,
+                pingMs = health.latencyMs ?: state.traffic.pingMs,
+            )
             commit()
             if (state.settings.smartRoute) probeAlternates(live.id)
             return
@@ -1263,14 +1425,26 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         }
     }
 
-    override fun onEngineColo(nodeId: String, colo: String) {
+    override fun onEngineColo(nodeId: String, colo: String, country: String?) {
         worker.execute {
+            val cleanColo = colo.trim().takeIf { Regex("^[A-Z]{3}$").matches(it) }
+            val cleanCountry = country?.trim()?.takeIf { it != "XX" && Regex("^[A-Z]{2}$").matches(it) }
+            if (cleanColo == null && cleanCountry == null) return@execute
+            if (state.status == "connecting" && state.activeNodeId == nodeId) {
+                val target = findNode(nodeId) ?: return@execute
+                if (target.kind != "warp") return@execute
+                if (cleanColo != null) pendingColo = cleanColo
+                if (cleanCountry != null) pendingCountry = cleanCountry
+                return@execute
+            }
             if (state.status != "connected" || !engineReady) return@execute
             val live = findNode(state.traffic.activeNodeId) ?: return@execute
             if (live.kind != "warp" || live.id != nodeId) return@execute
-            val clean = colo.trim()
-            if (clean.isEmpty() || clean == state.traffic.colo) return@execute
-            state.traffic = state.traffic.copy(colo = clean)
+            val traffic = state.traffic
+            val nextColo = cleanColo ?: traffic.colo
+            val nextCountry = cleanCountry ?: traffic.country
+            if (nextColo == traffic.colo && nextCountry == traffic.country) return@execute
+            state.traffic = traffic.copy(colo = nextColo, country = nextCountry)
             commit()
         }
     }

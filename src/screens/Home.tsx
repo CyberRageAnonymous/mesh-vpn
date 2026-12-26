@@ -7,6 +7,8 @@ import { ConnectOrb } from "../components/Orb";
 import { PathVisual } from "../components/PathVisual";
 import { connectionMeta, fastestOnlineNodeId } from "../status";
 import { formatPing, formatSpeed } from "../format";
+import { countryFromColo, countryName, isCountryCode } from "../countries";
+import { Flag } from "../components/Flag";
 
 export function HomeScreen({
   state,
@@ -51,10 +53,24 @@ export function HomeScreen({
   const displayIsWarp = displayNode?.kind === "warp";
   const pingNodeId = state.traffic.activeNodeId ?? (smart ? fastestId : state.activeNodeId) ?? displayNodeId;
   const pingNode = pingNodeId ? state.nodes.find((n) => n.id === pingNodeId) ?? null : null;
-  const ping = pingNodeId ? (state.health[pingNodeId]?.latencyMs ?? null) : null;
-  // WARP has no latency to show, so it gets a price tag instead of a dash.
-  const pingLabel = pingNode?.kind === "warp" ? "Free" : formatPing(ping);
+  const healthPing = pingNodeId ? (state.health[pingNodeId]?.latencyMs ?? null) : null;
+  // Real tunnel ping when connected, the previewed relay's last health check
+  // when idle. WARP has no health check, so it stays a dash until the tunnel
+  // probe measures it.
+  const ping = isConnected
+    ? state.traffic.pingMs ?? (pingNode?.kind === "warp" ? null : healthPing)
+    : pingNode?.kind === "warp"
+      ? null
+      : healthPing;
   const colo = state.traffic.colo ?? (displayNode ? state.health[displayNode.id]?.colo : null) ?? null;
+
+  // Exit country: the code the host measured, else one derived from the colo.
+  const connected = isConnected;
+  const exitCountry = connected
+    ? isCountryCode(state.traffic.country)
+      ? state.traffic.country
+      : countryFromColo(state.traffic.colo)
+    : null;
 
   // Smart Route with no live relay means WARP is what it fell back to.
   const sectionLabel = displayIsWarp
@@ -151,16 +167,12 @@ export function HomeScreen({
             </span>
             <span className="route-sub" style={{ display: "block" }}>
               {displayIsWarp
-                ? `Free WARP · MASQUE · no setup${colo ? ` · ${colo}` : ""}`
+                ? `Free WARP · gool MASQUE · no setup${colo ? ` · ${colo}` : ""}`
                 : `VLESS · WebSocket · TLS${colo ? ` · ${colo}` : ""}`}
             </span>
           </span>
           <span className="route-side">
-            {displayIsWarp ? (
-              <span className="chip chip-auto">Free</span>
-            ) : (
-              <span className="ping-badge tnum">{formatPing(ping)}</span>
-            )}
+            <span className="ping-badge tnum">{formatPing(ping)}</span>
             <ChevronRight size={18} aria-hidden="true" />
           </span>
         </button>
@@ -188,7 +200,37 @@ export function HomeScreen({
         </button>
       )}
 
-      <section className="glass stats-strip rise" style={{ "--d": 3 } as CSSProperties} aria-label="Live traffic">
+      {/* Exit country is always here, even with no relays. The flag shows
+          where my traffic leaves the network. */}
+      <section
+        className={`glass country-card rise${connected ? "" : " is-off"}`}
+        style={{ "--d": 3 } as CSSProperties}
+        aria-label="Exit country"
+      >
+        <div className="section-label">Exit country</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <span className="country-flag" aria-hidden="true">
+            <Flag code={exitCountry} size={34} />
+          </span>
+          <span className="country-text">
+            <span className="country-name" style={{ display: "block" }}>
+              {connected
+                ? exitCountry
+                  ? countryName(exitCountry) ?? exitCountry
+                  : "Checking location…"
+                : "Not connected"}
+            </span>
+            <span className="country-sub" style={{ display: "block" }}>
+              {connected
+                ? [exitCountry, state.traffic.colo].filter(Boolean).join(" · ") ||
+                  "Waiting for route details"
+                : "Connect to see your exit country"}
+            </span>
+          </span>
+        </div>
+      </section>
+
+      <section className="glass stats-strip rise" style={{ "--d": 4 } as CSSProperties} aria-label="Live traffic">
         <div className="stat-cell">
           <span className="stat-label">
             <ArrowDown className="ic-down" size={13} strokeWidth={2.6} aria-hidden="true" /> Down
@@ -205,7 +247,7 @@ export function HomeScreen({
           <span className="stat-label">
             <Gauge className="ic-ping" size={13} strokeWidth={2.4} aria-hidden="true" /> Ping
           </span>
-          <span className="stat-value tnum">{pingLabel}</span>
+          <span className="stat-value tnum">{formatPing(ping)}</span>
         </div>
       </section>
 

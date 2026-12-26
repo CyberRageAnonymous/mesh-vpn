@@ -8,6 +8,7 @@ const path = require("node:path");
 const { tail } = require("./redact.cjs");
 
 const AETHER_COLO_RE = /\bvia\s+([A-Z]{3})\b/;
+const AETHER_EXIT_RE = /\bgool exit:\s*[^,\s]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b/;
 const MISSING_ERROR = "Aether WARP engine is missing. Reinstall Mesh VPN or add a relay.";
 
 function aetherBinName() {
@@ -60,12 +61,30 @@ function parseColo(line) {
   return match ? match[1] : null;
 }
 
+function parseAetherExit(line) {
+  const text = String(line ?? "");
+  const match = AETHER_EXIT_RE.exec(text);
+  if (match) {
+    const country = match[1];
+    const colo = match[2];
+    if (/^[A-Z]{3}$/.test(colo)) {
+      return {
+        country: /^[A-Z]{2}$/.test(country) && country !== "XX" ? country : null,
+        colo,
+      };
+    }
+  }
+  const colo = parseColo(text);
+  return colo ? { country: null, colo } : null;
+}
+
 function aetherLogTail(text, max = 350) {
   return tail(text, max);
 }
 
 module.exports = {
   AETHER_COLO_RE,
+  AETHER_EXIT_RE,
   MISSING_ERROR,
   aetherBinName,
   findAetherBinary,
@@ -73,5 +92,6 @@ module.exports = {
   masqueConfigPath,
   buildAetherArgs,
   parseColo,
+  parseAetherExit,
   aetherLogTail,
 };

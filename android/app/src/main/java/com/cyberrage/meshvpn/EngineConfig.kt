@@ -5,9 +5,8 @@ import org.json.JSONObject
 import java.net.InetAddress
 import java.net.ServerSocket
 
-// Builds the two engine configs: Xray-core JSON (VLESS + WS + TLS outbound
-// with a local SOCKS5 inbound) and the hev-socks5-tunnel YAML that feeds
-// TUN packets into that inbound.
+// The two engine configs: Xray JSON (VLESS + WS + TLS outbound and a local
+// SOCKS5 inbound) plus the hev-socks5-tunnel YAML that feeds TUN packets to it.
 
 const val TUN_IPV4_ADDRESS = "172.19.0.1"
 const val TUN_IPV4_PREFIX = 30
@@ -18,8 +17,10 @@ const val TUN_MTU = 1500
 fun dnsServerFor(setting: String): String =
     if (setting == "google") "8.8.8.8" else "1.1.1.1"
 
+// I use IP DoH URLs so Xray does not have to resolve the resolver hostname
+// while DNS is still starting. Both providers have the IP in their cert.
 fun dohUrlFor(setting: String): String =
-    if (setting == "google") "https://dns.google/dns-query" else "https://cloudflare-dns.com/dns-query"
+    if (setting == "google") "https://8.8.8.8/dns-query" else "https://1.1.1.1/dns-query"
 
 fun fallbackTcpDnsFor(setting: String): String =
     if (setting == "google") "tcp://8.8.8.8:53" else "tcp://1.1.1.1:53"
@@ -55,11 +56,18 @@ fun buildXrayConfig(
         ),
     )
 
-    // The DNS module intercepts port 53 from the SOCKS inbound. Its own
-    // upstream lookup is tagged "dns" so the routing rule below sends it
-    // through the relay instead of leaking to the local network.
+    // Port 53 from the SOCKS inbound goes to the Xray DNS module. Its own
+    // lookups are tagged "dns" so the rule below sends them through the relay
+    // instead of leaking locally. IPv4 only: Aether is IPv4-only and Iranian
+    // mobile networks often drop IPv6, so AAAA answers made apps hang.
     val dnsServers = JSONArray().put(dohUrlFor(dnsSetting)).put(fallbackTcpDnsFor(dnsSetting))
-    root.put("dns", JSONObject().put("tag", "dns").put("servers", dnsServers))
+    root.put(
+        "dns",
+        JSONObject()
+            .put("tag", "dns")
+            .put("queryStrategy", "UseIPv4")
+            .put("servers", dnsServers),
+    )
 
     val socksInbound = JSONObject()
         .put("tag", "socks-in")
@@ -70,8 +78,8 @@ fun buildXrayConfig(
     root.put("inbounds", JSONArray().put(socksInbound))
 
     // WARP goes through the local Aether SOCKS listener instead of a relay.
-    // I keep the dns, stats and routing below exactly as they are so traffic
-    // accounting on the "proxy" tag keeps working either way.
+    // I keep dns, stats and routing the same so traffic accounting on the
+    // "proxy" tag works either way.
     val useUpstream = node.kind == "warp" || upstreamSocksPort != null
     val proxyOutbound = if (useUpstream) {
         val upstreamPort = upstreamSocksPort ?: 1080
@@ -160,6 +168,16 @@ fun buildXrayConfig(
             .put("ip", privateIps)
             .put("outboundTag", "direct"),
     )
+    // WARP is IPv4-only on purpose (-4). Global IPv6 literals would just hang
+    // or fail inside Aether, so I reject them right away and let apps retry IPv4.
+    if (node.kind == "warp") {
+        rules.put(
+            JSONObject()
+                .put("type", "field")
+                .put("ip", JSONArray().put("::/0"))
+                .put("outboundTag", "block"),
+        )
+    }
     // The relay carries TCP only, so remaining UDP fails fast instead of hanging.
     rules.put(
         JSONObject()

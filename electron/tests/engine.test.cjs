@@ -85,8 +85,59 @@ test("TUN config has the right inbound, TLS and DNS settings", () => {
   assert.equal(cfg.dns.servers[0].server, "1.1.1.1");
   assert.equal(cfg.dns.servers[0].detour, "proxy");
   assert.equal(cfg.route.default_domain_resolver, "remote");
+  assert.equal(cfg.route.auto_detect_interface, true);
+  assert.equal(cfg.route.find_process, undefined);
+  assert.equal(cfg.inbounds.length, 1);
+  assert.deepEqual(cfg.route.rules, [{ ip_is_private: true, outbound: "direct" }]);
   assert.equal(cfg.experimental.clash_api.external_controller, "127.0.0.1:9099");
   assert.ok(cfg.experimental.clash_api.secret.length >= 16);
+});
+
+test("TUN config adds a loopback probe inbound and keeps Aether traffic direct", () => {
+  const relay = buildConfig(
+    node,
+    { killSwitch: true, dns: "cloudflare" },
+    { proxyOnly: false, probePort: 19877, clashPort: 19099, clashSecret: "test-secret" },
+  );
+  assert.equal(relay.inbounds.length, 2);
+  assert.deepEqual(relay.inbounds[1], {
+    type: "mixed",
+    tag: "mixed-in",
+    listen: "127.0.0.1",
+    listen_port: 19877,
+  });
+  assert.equal(relay.route.auto_detect_interface, true);
+  assert.equal(relay.route.find_process, undefined);
+  assert.deepEqual(relay.route.rules, [{ ip_is_private: true, outbound: "direct" }]);
+
+  const warp = buildConfig(
+    warpNode,
+    { killSwitch: true, dns: "cloudflare" },
+    { proxyOnly: false, aetherPort: 19876, probePort: 19878, clashPort: 19099, clashSecret: "test-secret" },
+  );
+  assert.equal(warp.inbounds.length, 2);
+  assert.equal(warp.inbounds[1].tag, "mixed-in");
+  assert.equal(warp.inbounds[1].listen_port, 19878);
+  assert.equal(warp.route.auto_detect_interface, true);
+  assert.equal(warp.route.find_process, true);
+  assert.deepEqual(warp.route.rules[0], {
+    process_name: ["aether", "aether.exe"],
+    outbound: "direct",
+  });
+  assert.deepEqual(warp.route.rules[1], { ip_is_private: true, outbound: "direct" });
+  const check = checkConfig(warp);
+  assert.equal(check.ok, true, check.output);
+
+  const proxy = buildConfig(
+    warpNode,
+    { killSwitch: true, dns: "cloudflare" },
+    { proxyOnly: true, aetherPort: 19876, proxyPort: 17890, clashPort: 19099, clashSecret: "test-secret" },
+  );
+  assert.equal(proxy.inbounds.length, 1);
+  assert.equal(proxy.inbounds[0].listen_port, 17890);
+  assert.equal(proxy.route.find_process, undefined);
+  assert.equal(proxy.route.rules.some((rule) => rule.process_name), false);
+  assert.equal(checkConfig(proxy).ok, true);
 });
 
 test("google DNS and kill switch off are reflected in config", () => {
@@ -178,6 +229,17 @@ test("WARP config routes through Aether SOCKS5 and passes sing-box check for TUN
     assert.equal(cfg.dns.servers[0].detour, "proxy");
     assert.equal(cfg.dns.servers[0].server, "1.1.1.1");
     assert.equal(cfg.route.final, "proxy");
+    assert.equal(cfg.route.auto_detect_interface, true);
+    if (proxyOnly) {
+      assert.equal(cfg.route.find_process, undefined);
+      assert.equal(cfg.route.rules.some((rule) => rule.process_name), false);
+    } else {
+      assert.equal(cfg.route.find_process, true);
+      assert.deepEqual(cfg.route.rules[0], {
+        process_name: ["aether", "aether.exe"],
+        outbound: "direct",
+      });
+    }
     assert.equal(cfg.experimental.clash_api.external_controller, "127.0.0.1:19099");
     assert.equal(cfg.experimental.clash_api.secret, "test-secret");
     const check = checkConfig(cfg);

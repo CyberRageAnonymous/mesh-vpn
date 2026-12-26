@@ -69,9 +69,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # fetch:core picks the runner OS/arch, so the native x64 core is what the
-      # desktop tests exercise on every job (including the Intel runner that
-      # packages the arm64 mac build).
+      # fetch:core grabs the runner's native core, so tests run x64 even on the
+      # Intel job that packages arm64.
       - name: Fetch sing-box core for this runner
         run: npm run fetch:core
 

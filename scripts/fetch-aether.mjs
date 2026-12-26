@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Fetches the official Aether CLI into resources/bin for desktop builds and
-// into Android jniLibs as libaether.so. The desktop app runs it as the free
-// built-in WARP engine behind a local SOCKS5 listener.
+// I fetch Aether for desktop builds (resources/bin) and Android (jniLibs as
+// libaether.so). The desktop app runs it as the free WARP upstream behind a
+// local SOCKS5 listener.
 // Usage:
 //   node scripts/fetch-aether.mjs [--platform linux|darwin|win32] [--arch x64|arm64] [--force]
 //   node scripts/fetch-aether.mjs --android [--abi arm64-v8a,armeabi-v7a,x86_64] [--force]
@@ -179,7 +179,9 @@ function validHeader(bytes, kind) {
   const header = headerHex(bytes);
   if (kind === "elf") return header === "7f454c46";
   if (kind === "macho") return ["cffaedfe", "cafebabe", "feedfacf", "feedface"].includes(header);
-  if (kind === "pe") return header === "4d5a";
+  // PE files start with MZ ("4d5a") and the next two bytes vary, so I only
+  // check the prefix here.
+  if (kind === "pe") return header.startsWith("4d5a");
   return false;
 }
 

@@ -14,6 +14,7 @@ class MeshStore(context: Context) {
 
     companion object {
         const val LOG_CAP = 200
+        val STYLES = setOf("lite", "glass")
         private val THEMES = setOf("system", "dark", "light")
         private val DNS_CHOICES = setOf("cloudflare", "google")
         private val LOG_LEVELS = setOf("info", "warn", "error")
@@ -75,6 +76,8 @@ class MeshStore(context: Context) {
             sessionDown = 0,
             error = null,
             colo = null,
+            pingMs = null,
+            country = null,
         )
         state.engine = EngineInfo("tun", false, null)
         if (state.activeNodeId != null && state.nodes.none { it.id == state.activeNodeId }) {
@@ -112,6 +115,7 @@ class MeshStore(context: Context) {
         if (obj == null) return
         val base = Settings()
         var theme = base.theme
+        var style = base.style
         var autoConnect = base.autoConnect
         var smartRoute = base.smartRoute
         var autoFailover = base.autoFailover
@@ -119,6 +123,7 @@ class MeshStore(context: Context) {
         var dns = base.dns
 
         if (obj.opt("theme") is String) theme = obj.optString("theme")
+        if (obj.opt("style") is String) style = obj.optString("style")
         if (obj.opt("autoConnect") is Boolean) autoConnect = obj.optBoolean("autoConnect")
         if (obj.opt("smartRoute") is Boolean) smartRoute = obj.optBoolean("smartRoute")
         if (obj.opt("autoFailover") is Boolean) autoFailover = obj.optBoolean("autoFailover")
@@ -126,8 +131,17 @@ class MeshStore(context: Context) {
         if (obj.opt("dns") is String) dns = obj.optString("dns")
 
         if (theme !in THEMES) theme = "system"
+        if (style !in STYLES) style = "lite"
         if (dns !in DNS_CHOICES) dns = "cloudflare"
-        state.settings = Settings(theme, autoConnect, smartRoute, autoFailover, killSwitch, dns)
+        state.settings = Settings(
+            theme = theme,
+            style = style,
+            autoConnect = autoConnect,
+            smartRoute = smartRoute,
+            autoFailover = autoFailover,
+            killSwitch = killSwitch,
+            dns = dns,
+        )
     }
 
     private fun applyTraffic(state: MeshState, obj: JSONObject?) {

@@ -1,5 +1,5 @@
-// sing-box 1.14.11 + Aether WARP process manager. Owns one tunnel at a time
-// and reads traffic totals from sing-box's Clash API.
+// Runs sing-box 1.14.11 and the Aether WARP process. One tunnel at a time;
+// traffic totals come from sing-box's Clash API.
 
 const { spawn, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
@@ -15,6 +15,7 @@ const {
   buildAetherArgs,
   findAetherBinary,
   parseColo,
+  parseAetherExit,
   aetherLogTail,
 } = require("./aether.cjs");
 
@@ -83,13 +84,14 @@ async function stopChild(child) {
   }
 }
 
-// 1.14 removed the legacy DNS server format and requires a domain resolver.
-// VLESS resolves its relay through local DNS so it never tries to reach its
-// own edge through itself. WARP instead points the proxy outbound at Aether's
-// local SOCKS5 listener.
+// sing-box 1.14 dropped the old DNS format and wants a domain resolver. I
+// resolve VLESS through local DNS so it does not try to reach its own edge
+// through itself. WARP points the proxy outbound at Aether's local SOCKS5
+// listener instead.
 function buildConfig(node, settings = {}, options = {}) {
   const proxyOnly = options.proxyOnly ?? proxyOnlyMode();
   const proxyPort = Number(options.proxyPort ?? process.env.MESH_PROXY_PORT ?? 7890);
+  const probePort = Number(options.probePort);
   const clashPort = Number(options.clashPort ?? process.env.MESH_CLASH_PORT ?? 9099);
   const clashSecret = options.clashSecret || process.env.MESH_CLASH_SECRET || crypto.randomBytes(16).toString("hex");
   const plainWs = process.env.MESH_WS_SCHEME === "ws" || process.env.MESH_TLS === "0";
@@ -132,6 +134,7 @@ function buildConfig(node, settings = {}, options = {}) {
     };
   }
 
+  const probeReady = Number.isInteger(probePort) && probePort >= 1 && probePort <= 65535;
   const inbounds = proxyOnly
     ? [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: proxyPort }]
     : [
@@ -144,6 +147,19 @@ function buildConfig(node, settings = {}, options = {}) {
           stack: "mixed",
         },
       ];
+  // In TUN mode I add a hidden loopback mixed inbound for the trace probe,
+  // so ping and country are measured through the same route as user traffic.
+  if (!proxyOnly && probeReady) {
+    inbounds.push({ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: probePort });
+  }
+
+  const routeRules = [];
+  if (warp && !proxyOnly) {
+    // Aether needs a direct path to Cloudflare for its own MASQUE/NAT64 hop.
+    // Without this rule its packets hit the TUN and loop right back to Aether.
+    routeRules.push({ process_name: ["aether", "aether.exe"], outbound: "direct" });
+  }
+  routeRules.push({ ip_is_private: true, outbound: "direct" });
 
   return {
     log: { level: process.env.MESH_SINGBOX_LOG || "warn", timestamp: true },
@@ -164,8 +180,12 @@ function buildConfig(node, settings = {}, options = {}) {
     inbounds,
     outbounds: [outbound, { type: "direct", tag: "direct" }],
     route: {
+      // Keep the core's own outbound sockets off the TUN, otherwise they loop
+      // back into it. That was the "connected but dead" bug.
+      auto_detect_interface: true,
+      ...(warp && !proxyOnly ? { find_process: true } : {}),
       default_domain_resolver: "remote",
-      rules: [{ ip_is_private: true, outbound: "direct" }],
+      rules: routeRules,
       final: "proxy",
     },
     experimental: {
@@ -215,6 +235,9 @@ class Engine {
     this.ready = false;
     this.warp = false;
     this.colo = null;
+    this.country = null;
+    this.aetherPort = null;
+    this.probePort = null;
     this.logBuffer = "";
     this.logLinesSent = 0;
     this.aetherLogBuffer = "";
@@ -233,13 +256,15 @@ class Engine {
   }
 
   async start(options) {
-    const { node, settings, proxyOnly } = options;
+    const { node, settings } = options;
+    const proxyOnly = options.proxyOnly ?? proxyOnlyMode();
     await this.stop();
     const warp = node.kind === "warp";
     const binary = findBinary();
     const aetherBinary = warp ? findAetherBinary() : null;
     const aetherPort = warp ? await pickFreePort() : null;
-    const config = buildConfig(node, settings, { proxyOnly, aetherPort });
+    const probePort = proxyOnly ? null : await pickFreePort();
+    const config = buildConfig(node, settings, { proxyOnly, aetherPort, probePort });
     const check = checkConfig(config, { binary });
     if (!check.ok) {
       throw new Error(`Engine config rejected: ${check.output || `exit ${check.status}`}`);
@@ -254,6 +279,8 @@ class Engine {
     this.ready = false;
     this.warp = warp;
     this.colo = null;
+    this.country = null;
+    this.aetherPort = warp ? aetherPort : null;
     this.logBuffer = "";
     this.logLinesSent = 0;
     this.aetherLogBuffer = "";
@@ -338,8 +365,8 @@ class Engine {
     }
 
     if (!coreReady || !socksReady) {
-      // Grab the tail before stop() wipes the buffers, otherwise the error
-      // loses every clue about why the engine refused to come up.
+      // Read the tail before stop() clears the buffers. Otherwise the error
+      // has no clue why the engine failed to come up.
       const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 350);
       await this.stop();
       if (aetherExited || aetherSpawnError) {
@@ -360,10 +387,13 @@ class Engine {
     }
 
     this.ready = true;
+    const probeInbound = config.inbounds.find((inbound) => inbound.tag === "mixed-in");
+    this.probePort = probeInbound?.listen_port ?? null;
     this.meta = {
       mode: proxyOnly ? "proxy" : "tun",
       clashSecret: config.experimental.clash_api.secret,
       proxyPort: config.inbounds[0]?.listen_port ?? 7890,
+      probePort: this.probePort,
       clashPort: Number(config.experimental.clash_api.external_controller.split(":")[1]),
     };
     this.pollTimer = setInterval(() => this.pollTraffic(apiUrl, headers), POLL_INTERVAL_MS);
@@ -371,7 +401,7 @@ class Engine {
     this.watchExit(exitPromise, runId);
     if (warp) {
       this.watchAetherExit(aetherExitPromise, runId);
-      if (this.colo) this.onColo(this.colo);
+      if (this.colo || this.country) this.onColo(this.colo, this.country);
     }
     return this.meta;
   }
@@ -396,10 +426,15 @@ class Engine {
       const line = rawLine.trim();
       if (!line) continue;
       this.aetherLogBuffer = aetherLogTail(`${this.aetherLogBuffer}\n${line}`, 4000);
-      const colo = parseColo(line);
-      if (colo && !this.stopping && colo !== this.colo) {
-        this.colo = colo;
-        this.onColo(colo);
+      const exit = parseAetherExit(line);
+      if (exit && !this.stopping) {
+        const coloChanged = Boolean(exit.colo) && exit.colo !== this.colo;
+        const countryChanged = Boolean(exit.country) && exit.country !== this.country;
+        if (coloChanged) this.colo = exit.colo;
+        if (countryChanged) this.country = exit.country;
+        if ((coloChanged || countryChanged) && (exit.colo || exit.country)) {
+          this.onColo(this.colo, this.country);
+        }
       }
       if (this.aetherLogLinesSent >= 8) continue;
       if (/(error|fatal|warn|permission|denied|failed)/i.test(line)) {
@@ -498,9 +533,11 @@ class Engine {
     this.aetherLogBuffer = "";
     this.aetherLineBuffer = "";
     this.colo = null;
-    // Only the generated sing-box config is removed; warp-masque.toml,
-    // warp-masque-lastconn.toml and warp-masque-gool.toml stay so Aether
-    // reuses the WARP identities and cached gateway.
+    this.country = null;
+    this.aetherPort = null;
+    this.probePort = null;
+    // I delete only the generated sing-box config. The three warp-masque*.toml
+    // files stay so Aether keeps its WARP identities and cached gateway.
     if (this.configPath) {
       fs.rmSync(this.configPath, { force: true });
       this.configPath = null;
@@ -523,6 +560,7 @@ module.exports = {
   findAetherBinary,
   buildAetherArgs,
   parseColo,
+  parseAetherExit,
   aetherDataDir,
   masqueConfigPath,
   aetherLogTail,

@@ -1,8 +1,8 @@
 import type { MeshState } from "./types";
 import { formatBytes, formatClock, formatPing, redactSecrets } from "./format";
 
-// Plain-text diagnostics for bug reports. Never includes UUIDs, full
-// subscription URLs or tokens — the contract is strict about this.
+// Plain-text diagnostics for bug reports. No UUIDs, sub URLs or tokens in
+// here; I redact them.
 export function buildDiagnostics(state: MeshState): string {
   const lines: string[] = [];
   lines.push("Mesh VPN diagnostics");
@@ -25,11 +25,14 @@ export function buildDiagnostics(state: MeshState): string {
       : "  none",
   );
   if (state.traffic.colo) lines.push(`  Colo: ${state.traffic.colo}`);
+  if (state.traffic.pingMs !== null) lines.push(`  Ping: ${formatPing(state.traffic.pingMs)}`);
+  if (state.traffic.country) lines.push(`  Exit country: ${state.traffic.country}`);
   if (state.traffic.error) lines.push(`  Error: ${redactSecrets(state.traffic.error)}`);
   lines.push("");
 
   lines.push("Settings:");
   lines.push(`  Theme:        ${state.settings.theme}`);
+  lines.push(`  Style:        ${state.settings.style}`);
   lines.push(`  Smart Route:  ${state.settings.smartRoute ? "on" : "off"}`);
   lines.push(`  Auto Failover:${state.settings.autoFailover ? " on" : " off"}`);
   lines.push(`  Auto Connect: ${state.settings.autoConnect ? "on" : "off"}`);

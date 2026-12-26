@@ -12,7 +12,7 @@ import { LogsSheet } from "./sheets/LogsSheet";
 
 type SheetId = "add" | "logs" | null;
 
-// Quiet ink/navy backdrop with a couple of soft washes. The glass does the rest.
+// Quiet ink/navy backdrop with a couple of soft washes. Lite hides the washes.
 function AuroraBackground() {
   return (
     <div className="aurora" aria-hidden="true">
@@ -38,7 +38,9 @@ export default function App() {
   const closeSheet = useCallback(() => setSheet(null), []);
 
   // Theme comes from the host state. "system" follows the OS live.
+  // Style defaults to lite so the splash and any old saved state stay light.
   const themeSetting = state?.settings.theme ?? "dark";
+  const styleSetting = state?.settings.style ?? "lite";
   useEffect(() => {
     const root = document.documentElement;
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
@@ -49,13 +51,14 @@ export default function App() {
         themeSetting === "system" ? (media.matches ? "light" : "dark") : themeSetting;
       root.dataset.theme = resolved;
       root.style.colorScheme = resolved;
+      root.dataset.style = styleSetting;
       if (meta) meta.content = resolved === "light" ? "#edf3f8" : "#05070f";
     };
 
     apply();
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
-  }, [themeSetting]);
+  }, [themeSetting, styleSetting]);
 
   // Start each tab at the top.
   useEffect(() => {

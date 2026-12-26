@@ -7,11 +7,11 @@ import type {
   NodeHealth,
   Subscription,
 } from "./types";
+import { countryFromColo } from "./countries";
 
-// Demo host for plain-browser preview (Vite dev / screenshots).
-// Speaks the exact same JSON-RPC protocol as the real Electron/Android
-// hosts, so the UI cannot tell the difference. Never ship this through
-// a real host — the bridge only uses it when window.MeshHost is missing.
+// Fake host for browser preview (Vite dev / screenshots). Same JSON-RPC
+// shape as the real Electron/Android hosts; only used when window.MeshHost
+// is missing, so a real host never shows fake nodes.
 
 type Emit = (event: unknown) => void;
 type RpcResponse = { ok: true; result: unknown } | { ok: false; error: string };
@@ -151,7 +151,7 @@ function manualToNode(input: ManualNodeInput): MeshNode {
 }
 
 export function createMockHost(emit: Emit) {
-  // The built-in free node every host keeps first. No UUID, no path, no config.
+  // Built-in WARP node, always first. No UUID, no path, no config.
   const warp: MeshNode = {
     id: "aether-warp",
     kind: "warp",
@@ -188,6 +188,7 @@ export function createMockHost(emit: Emit) {
     activeNodeId: warp.id,
     settings: {
       theme: "dark",
+      style: "lite",
       autoConnect: false,
       smartRoute: true,
       autoFailover: true,
@@ -206,6 +207,8 @@ export function createMockHost(emit: Emit) {
       totalDown: 412_000_000,
       error: null,
       colo: null,
+      pingMs: null,
+      country: null,
     },
     subscriptions: [],
     logs: [
@@ -227,9 +230,20 @@ export function createMockHost(emit: Emit) {
     state.logs = [log(level, message), ...state.logs].slice(0, 200);
   };
 
+  // Live route info only belongs to the current tunnel, so I clear it on
+  // connect, disconnect or error.
+  const clearLiveRoute = () => {
+    state.traffic.colo = null;
+    state.traffic.pingMs = null;
+    state.traffic.country = null;
+  };
+
   const setStatus = (status: MeshState["status"]) => {
     state.status = status;
     state.traffic.status = status;
+    if (status === "connecting" || status === "disconnected" || status === "error") {
+      clearLiveRoute();
+    }
   };
 
   const later = (fn: () => void, ms: number) => {
@@ -261,7 +275,7 @@ export function createMockHost(emit: Emit) {
     }, 1600);
   };
 
-  // Relays only — WARP never appears in health, so it never wins here.
+  // Relays only. WARP never appears in health, so it never wins here.
   const fastestOnlineRelay = (): MeshNode | null => {
     let best: MeshNode | null = null;
     let bestMs = Infinity;
@@ -318,6 +332,10 @@ export function createMockHost(emit: Emit) {
             state.traffic.activeNodeId = captured.id;
             state.traffic.connectedAt = Date.now();
             state.traffic.colo = isWarp ? "FRA" : state.health[captured.id]?.colo ?? coloFor(captured);
+            // Demo ping stands in for the real tunnel probe: WARP measures
+            // through Aether, a relay starts with its last health latency.
+            state.traffic.pingMs = isWarp ? 38 : state.health[captured.id]?.latencyMs ?? null;
+            state.traffic.country = countryFromColo(state.traffic.colo);
             state.traffic.sessionUp = 0;
             state.traffic.sessionDown = 0;
             state.engine.note = isWarp ? "Aether WARP (free WARP)" : null;
@@ -340,7 +358,7 @@ export function createMockHost(emit: Emit) {
             state.traffic.connectedAt = null;
             state.traffic.upBps = 0;
             state.traffic.downBps = 0;
-            state.traffic.colo = null;
+            clearLiveRoute();
             state.engine.note = null;
             pushLog("info", "Disconnected.");
             broadcast();
@@ -362,6 +380,15 @@ export function createMockHost(emit: Emit) {
 
         case "updateSettings": {
           const patch = (params.patch ?? {}) as Partial<MeshState["settings"]>;
+          if (patch.style !== undefined && patch.style !== "lite" && patch.style !== "glass") {
+            return fail("Style must be lite or glass.");
+          }
+          if (patch.theme !== undefined && patch.theme !== "system" && patch.theme !== "dark" && patch.theme !== "light") {
+            return fail("Theme must be system, dark or light.");
+          }
+          if (patch.dns !== undefined && patch.dns !== "cloudflare" && patch.dns !== "google") {
+            return fail("DNS must be cloudflare or google.");
+          }
           state.settings = { ...state.settings, ...patch };
           pushLog("info", "Settings updated.");
           broadcast();
@@ -405,6 +432,7 @@ export function createMockHost(emit: Emit) {
           if (state.activeNodeId === nodeId) state.activeNodeId = state.nodes[0]?.id ?? null;
           if (state.traffic.activeNodeId === nodeId && state.traffic.status === "connected") {
             state.traffic.activeNodeId = null;
+            clearLiveRoute();
           }
           pushLog("info", `Relay removed: ${node.name}.`);
           broadcast();
@@ -444,6 +472,13 @@ export function createMockHost(emit: Emit) {
             if (state.settings.smartRoute) {
               const best = fastestOnlineRelay();
               if (best) state.activeNodeId = best.id;
+            }
+            // A live relay refreshes its real ping and colo on each test.
+            const live = state.traffic.activeNodeId ? state.health[state.traffic.activeNodeId] : undefined;
+            if (state.traffic.status === "connected" && live) {
+              state.traffic.pingMs = live.latencyMs;
+              state.traffic.colo = live.colo;
+              state.traffic.country = countryFromColo(live.colo);
             }
             broadcast();
           }, 800);
@@ -528,7 +563,7 @@ export function createMockHost(emit: Emit) {
     if (!existing) state.subscriptions = [...state.subscriptions, sub];
 
     // The demo invents two relays for the subscription and replaces any
-    // previous nodes that came from the same subscription (per contract).
+    // previous nodes from the same one.
     const cityNames = ["Oslo Edge", "Vienna Edge"];
     const fresh: MeshNode[] = cityNames.map((city, i) => {
       const node = demoNode({

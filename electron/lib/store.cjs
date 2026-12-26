@@ -1,5 +1,5 @@
-// Persisted Mesh state. Everything transient resets on load: a restarted
-// app is always disconnected, even if the previous run crashed mid-tunnel.
+// Saved Mesh state. On load I reset everything transient: a restarted app is
+// disconnected even if the last run crashed mid-tunnel.
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -8,9 +8,9 @@ const { redact } = require("./redact.cjs");
 const { normalizeBuiltinNode } = require("./nodes.cjs");
 
 const LOG_CAP = 200;
-const SETTINGS_KEYS = ["theme", "autoConnect", "smartRoute", "autoFailover", "killSwitch", "dns"];
+const SETTINGS_KEYS = ["theme", "style", "autoConnect", "smartRoute", "autoFailover", "killSwitch", "dns"];
 
-// Built-in free WARP node. Always first, never from a link or subscription.
+// My built-in free WARP node. Always first, never from a link or subscription.
 const BUILTIN_WARP_NODE = Object.freeze({
   id: "aether-warp",
   kind: "warp",
@@ -32,8 +32,8 @@ function warpNode() {
 
 function normalizeNode(raw) {
   if (!raw || typeof raw !== "object") return null;
-  // Only the canonical WARP entry is allowed. A saved node claiming to be
-  // WARP with another id is junk and gets dropped instead of duplicated.
+  // Only the real WARP entry counts. A saved fake with another id gets
+  // dropped instead of duplicated.
   if (raw.id === BUILTIN_WARP_NODE.id) return warpNode();
   if (raw.kind === "warp") return null;
   if (!raw.id || !raw.uuid) return null;
@@ -62,6 +62,7 @@ function defaults() {
     activeNodeId: BUILTIN_WARP_NODE.id,
     settings: {
       theme: "system",
+      style: "lite",
       autoConnect: false,
       smartRoute: true,
       autoFailover: true,
@@ -80,6 +81,8 @@ function defaults() {
       totalDown: 0,
       error: null,
       colo: null,
+      pingMs: null,
+      country: null,
     },
     subscriptions: [],
     logs: [],
@@ -146,6 +149,7 @@ class AppStore {
           }
         }
         if (!["system", "dark", "light"].includes(settings.theme)) settings.theme = "system";
+        if (!["lite", "glass"].includes(settings.style)) settings.style = "lite";
         if (!["cloudflare", "google"].includes(settings.dns)) settings.dns = "cloudflare";
       }
       const traffic = { ...base.traffic };
@@ -182,7 +186,7 @@ class AppStore {
           }
         }
       }
-      delete health[BUILTIN_WARP_NODE.id]; // WARP has no HTTP health check.
+      delete health[BUILTIN_WARP_NODE.id]; // WARP gets no HTTP health entry. I probe its ping through the tunnel instead.
       base.health = health;
       const ids = new Set(base.nodes.map((n) => n.id));
       base.activeNodeId = typeof loaded.activeNodeId === "string" && ids.has(loaded.activeNodeId)

@@ -2,7 +2,7 @@
 
 Mesh VPN is my free, self-hosted VPN project. It ships with a built-in free Cloudflare WARP mode (Aether) that needs no account or config, and you can also run your own relay on Cloudflare Workers (free tier) over VLESS + WebSocket + TLS on port 443. No VPS, no paid relay, no accounts inside the app.
 
-It has the same calm Liquid Glass UI on desktop and Android. The app can test relays, pick the fastest live relay, use free WARP when you have no relays or they are offline, and fail over automatically when the live connection drops.
+It has the same calm English UI on desktop and Android: Lite is the default flat style, and Liquid Glass is there if you want the blur and glow. It can test relays, pick the fastest live one, use free WARP when you've got no relays, and fail over when the tunnel dies.
 
 ![Mesh VPN](resources/brand/icon.png)
 
@@ -14,7 +14,9 @@ It has the same calm Liquid Glass UI on desktop and Android. The app can test re
 - Connects from desktop (Electron + sing-box) and Android (Xray-core via `libv2ray.aar` + `hev-socks5-tunnel.aar`). WARP is just another outbound behind the same TUN, kill switch, stats and logs.
 - Imports relays from a subscription URL, a `vless://` link, or manual entry.
 - Smart Route picks the fastest live relay, or falls back to Aether WARP when no relay is online. Auto failover moves between relays and WARP in both directions.
-- Health checks hit `https://<relay-host>:443/health?probe=1` and show latency/colo when available. WARP colo comes from Aether's exit log.
+- Health checks hit `https://<relay-host>:443/health?probe=1` and show latency/colo when available. WARP ping, colo and exit country come from a real Cloudflare trace request through the tunnel, plus Aether's exit log when it prints one.
+- Every connect fetches that trace through the live tunnel before the app says connected. If no traffic passes it stops with a clear error instead of hanging on a fake connected state. While WARP is live, monitor ticks probe again and 3 failures in a row count as a drop.
+- Two looks, same English layout: Lite is the default (flat, no blur/glow/motion); Liquid Glass is opt-in in Settings.
 - Redacts UUIDs, subscription URLs, and tokens from logs. No analytics, no telemetry.
 
 ## What it does not ship with
@@ -155,7 +157,7 @@ The Worker subscription endpoint (`GET /sub?token=...`) returns base64 text with
 | Command | What it covers | Current result |
 |---|---|---|
 | `npm run build:ui` | TypeScript check + Vite production build | passes locally |
-| `npm run test:desktop` | Desktop node parsing, engine config, controller, store, redaction | 48 tests pass |
+| `npm run test:desktop` | Desktop node parsing, engine config, controller, probe, store, redaction | 94 tests (93 pass, 1 skipped without the Aether binary locally) |
 | `cd worker && npm test` | Worker unit tests (config, landing, sub, vless header parsing) | 21 tests pass |
 | `cd worker && npm run test:e2e` | Real wrangler dev + sing-box end-to-end (needs `resources/bin/sing-box`) | passes locally when core is present |
 | `cd worker && npm run typecheck` | Worker TypeScript check | passes locally |

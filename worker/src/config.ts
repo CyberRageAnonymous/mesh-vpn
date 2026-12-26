@@ -46,8 +46,8 @@ export function jsonHeaders(): HeadersInit {
   };
 }
 
-// Constant-time-ish compare for secrets. Length mismatch still leaks length, but
-// tokens are fixed-format in practice; this avoids the obvious early-return compare.
+// Compare secrets without bailing on the first wrong byte. Length still leaks,
+// but my tokens are fixed length anyway.
 export function safeEqual(a: string, b: string): boolean {
   const aBytes = new TextEncoder().encode(a);
   const bBytes = new TextEncoder().encode(b);

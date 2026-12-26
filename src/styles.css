@@ -1,13 +1,9 @@
-/* Mesh VPN — Liquid Glass UI v2.
+/* Mesh VPN — UI v2.
    One stylesheet for Electron, Android WebView and browser preview.
-   Dark is the default; light is pearl/ice. Theme lives on html[data-theme]
-   and is driven from state.settings.theme.
-
-   How I build the glass now:
-   - a calm ink/navy backdrop with a few soft washes sits behind everything;
-   - main panes get a modest frosted blur, small controls use solid tints;
-   - a masked gradient paints the bright refractive rim, a second layer
-     paints the curved specular sheen, and a drop shadow floats the pane. */
+   Dark is the default; light is pearl/ice. Theme and style both come
+   from state.settings. Lite is flat solid surfaces with no blur, glow or
+   motion. Glass (html[data-style="glass"]) keeps the old layered look:
+   frosted panes, gradient rim, specular sheen and a soft drop shadow. */
 
 /* ---------- tokens ---------- */
 
@@ -2203,6 +2199,489 @@ html[data-theme="light"] .splash-pulse {
   text-shadow: var(--heading-shadow);
 }
 
+/* ---------- exit country & flags ---------- */
+
+.country-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: 26px;
+}
+
+.country-card.is-off .country-flag,
+.country-card.is-off .country-name {
+  opacity: 0.72;
+}
+
+.country-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border-radius: 8px;
+  overflow: hidden;
+  color: var(--ink-3);
+  background: var(--glass-body-soft);
+  border: 1px solid var(--stroke);
+  box-shadow: 0 6px 14px -6px rgba(0, 4, 24, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+.country-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.country-name {
+  font-size: 17px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.country-sub {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ink-3);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flag-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: inherit;
+  color: var(--ink-3);
+}
+
+.flag-badge .fi {
+  display: block;
+  width: 100%;
+  height: 100%;
+  line-height: 1;
+  background-size: cover;
+  background-position: center;
+  border-radius: inherit;
+}
+
+.flag-empty {
+  background: var(--glass-body-soft);
+}
+
+.inline-flag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  line-height: 0;
+}
+
+.inline-flag .flag-badge {
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.inline-flag .flag-empty {
+  background: transparent;
+}
+
+.seg-group + .seg-group {
+  margin-top: 18px;
+}
+
+.seg-note {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-3);
+  font-weight: 530;
+  margin-top: 10px;
+}
+
+/* ---------- Lite visual style (default) ----------
+   Flat, calm surfaces. No blur, rim gradients, specular sheen, glow,
+   decorative motion or hover spring. Only the loading spinner still turns. */
+
+html[data-style="lite"] {
+  --bg: #0b1120;
+  --bg-2: #0b1120;
+  --glass-hi: transparent;
+  --glass-body: #131c2f;
+  --glass-hi-soft: transparent;
+  --glass-body-soft: #182338;
+  --glass-deep: #182338;
+  --glass-deep-hi: transparent;
+  --glass-chip: #1b2740;
+  --glass-edge: #2b3a55;
+  --stroke: #2b3a55;
+  --stroke-soft: #223049;
+  --stroke-strong: #3c5072;
+  --divider: #24324a;
+  --input-bg: #121b2e;
+  --rim: none;
+  --specular: none;
+  --shadow-card: none;
+  --shadow-pill: none;
+  --shadow-sheet: none;
+  --accent: #3c74b0;
+  --accent-glow: transparent;
+  --tab-body: #111a2d;
+  --sheet-body: #141e33;
+  --orb-body: #18243b;
+  --orb-specular: none;
+  --orb-shadow: none;
+  --switch-off: #2b3a55;
+  --track-bg: #121b2e;
+  --pill-bg: #24334e;
+  --input-inset: none;
+  --heading-shadow: none;
+}
+
+html[data-style="lite"][data-theme="light"] {
+  --bg: #eef2f7;
+  --bg-2: #eef2f7;
+  --glass-hi: transparent;
+  --glass-body: #ffffff;
+  --glass-hi-soft: transparent;
+  --glass-body-soft: #f6f9fd;
+  --glass-deep: #ffffff;
+  --glass-deep-hi: transparent;
+  --glass-chip: #f2f6fb;
+  --glass-edge: #d1dce9;
+  --stroke: #d1dce9;
+  --stroke-soft: #e0e8f2;
+  --stroke-strong: #b7c7dc;
+  --divider: #e0e8f2;
+  --input-bg: #f5f8fc;
+  --rim: none;
+  --specular: none;
+  --shadow-card: none;
+  --shadow-pill: none;
+  --shadow-sheet: none;
+  --accent: #356fa8;
+  --accent-glow: transparent;
+  --tab-body: #ffffff;
+  --sheet-body: #ffffff;
+  --orb-body: #ffffff;
+  --orb-specular: none;
+  --orb-shadow: none;
+  --switch-off: #c3d0e0;
+  --track-bg: #e6edf5;
+  --pill-bg: #e5eef8;
+  --input-inset: none;
+  --heading-shadow: none;
+}
+
+html[data-style="lite"] *,
+html[data-style="lite"] *::before,
+html[data-style="lite"] *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+  filter: none !important;
+  animation: none;
+  transition: none;
+}
+
+/* Keep the functional progress spinner. */
+html[data-style="lite"] .spin {
+  animation: spin 0.9s linear infinite;
+}
+
+/* Drop the refractive rim, specular sheen and glossy overlays. */
+html[data-style="lite"] :is(.glass, .tabbar, .sheet, .btn-glass, .btn-primary, .icon-btn, .toast, .orb-btn, .status-pill, .ping-badge, .chip, .mini-btn, .path-orb, .seg-pill, .sheen, .setting-icon, .node-orb)::before,
+html[data-style="lite"] :is(.glass, .tabbar, .sheet, .btn-glass, .btn-primary, .icon-btn, .toast, .orb-btn, .status-pill, .ping-badge, .chip, .mini-btn, .path-orb, .seg-pill, .sheen, .setting-icon, .node-orb)::after {
+  display: none;
+}
+
+html[data-style="lite"] .aurora {
+  background: var(--bg);
+}
+
+html[data-style="lite"] .aurora-base,
+html[data-style="lite"] .aurora-wash,
+html[data-style="lite"] .orb-halo,
+html[data-style="lite"] .orb-glow,
+html[data-style="lite"] .ripple,
+html[data-style="lite"] .orb-orbit,
+html[data-style="lite"] .flow-dot {
+  display: none;
+}
+
+/* Solid tinted surfaces and crisp borders. */
+html[data-style="lite"] .glass,
+html[data-style="lite"] .tabbar,
+html[data-style="lite"] .sheet,
+html[data-style="lite"] .btn-glass,
+html[data-style="lite"] .icon-btn,
+html[data-style="lite"] .status-pill,
+html[data-style="lite"] .ping-badge,
+html[data-style="lite"] .chip,
+html[data-style="lite"] .mini-btn,
+html[data-style="lite"] .path-orb,
+html[data-style="lite"] .toast {
+  background: var(--glass-body);
+  border: 1px solid var(--stroke);
+}
+
+html[data-style="lite"] .btn-glass,
+html[data-style="lite"] .icon-btn,
+html[data-style="lite"] .status-pill,
+html[data-style="lite"] .ping-badge,
+html[data-style="lite"] .chip,
+html[data-style="lite"] .mini-btn,
+html[data-style="lite"] .path-orb,
+html[data-style="lite"] .toast {
+  background: var(--glass-body-soft);
+}
+
+html[data-style="lite"] .glass,
+html[data-style="lite"] .settings-list,
+html[data-style="lite"] .node-card,
+html[data-style="lite"] .route-card,
+html[data-style="lite"] .country-card,
+html[data-style="lite"] .stats-strip,
+html[data-style="lite"] .note-card,
+html[data-style="lite"] .empty-card,
+html[data-style="lite"] .sub-row,
+html[data-style="lite"] .failover-row,
+html[data-style="lite"] .sheet {
+  border-radius: 14px;
+}
+
+html[data-style="lite"] .tabbar,
+html[data-style="lite"] .btn,
+html[data-style="lite"] .icon-btn,
+html[data-style="lite"] .status-pill,
+html[data-style="lite"] .toast,
+html[data-style="lite"] .segmented,
+html[data-style="lite"] .seg-btn,
+html[data-style="lite"] .tab-btn,
+html[data-style="lite"] .tab-pill,
+html[data-style="lite"] .mini-btn,
+html[data-style="lite"] .input,
+html[data-style="lite"] .textarea,
+html[data-style="lite"] .setting-icon,
+html[data-style="lite"] .smart-icon,
+html[data-style="lite"] .node-remove,
+html[data-style="lite"] .path-orb {
+  border-radius: 10px;
+}
+
+html[data-style="lite"] .chip,
+html[data-style="lite"] .ping-badge,
+html[data-style="lite"] .proto-chip,
+html[data-style="lite"] .live-badge,
+html[data-style="lite"] .country-flag,
+html[data-style="lite"] .flag-badge {
+  border-radius: 6px;
+}
+
+/* No text shadows, drop shadows or heading glow. */
+html[data-style="lite"] .brand-name,
+html[data-style="lite"] .brand-sub,
+html[data-style="lite"] .orb-helper,
+html[data-style="lite"] .orb-route,
+html[data-style="lite"] .page-title,
+html[data-style="lite"] .page-sub,
+html[data-style="lite"] .splash-name,
+html[data-style="lite"] .splash-sub,
+html[data-style="lite"] .btn-primary,
+html[data-style="lite"] .mini-btn-danger,
+html[data-style="lite"] .node-orb {
+  text-shadow: none;
+}
+
+html[data-style="lite"] .brand-accent {
+  background: none;
+  color: var(--amber);
+  -webkit-text-fill-color: currentColor;
+}
+
+/* Flat accents, buttons and switches. */
+html[data-style="lite"] .btn-primary,
+html[data-style="lite"] .switch.is-on,
+html[data-style="lite"] .smart-icon,
+html[data-style="lite"] .node-check {
+  background: var(--accent);
+  border-color: var(--accent);
+  text-shadow: none;
+}
+
+html[data-style="lite"] .mini-btn-danger {
+  background: #c64555;
+  border-color: #c64555;
+  color: #ffffff;
+  text-shadow: none;
+}
+
+html[data-style="lite"] .chip-auto,
+html[data-style="lite"][data-theme="light"] .chip-auto {
+  background: var(--glass-chip);
+  border-color: var(--stroke);
+}
+
+html[data-style="lite"] .chip-auto { color: var(--cyan); }
+html[data-style="lite"][data-theme="light"] .chip-auto { color: #066a90; }
+
+html[data-style="lite"] .orb-btn,
+html[data-style="lite"] .orb-wrap.is-live .orb-btn,
+html[data-style="lite"][data-theme="light"] .orb-btn,
+html[data-style="lite"][data-theme="light"] .orb-wrap.is-live .orb-btn {
+  background: var(--orb-body);
+  border: 1px solid var(--stroke-strong);
+}
+
+html[data-style="lite"] .orb-wrap.is-live .orb-btn {
+  border-color: var(--accent);
+}
+
+html[data-style="lite"] .orb-icon,
+html[data-style="lite"] .orb-wrap.is-live .orb-icon,
+html[data-style="lite"][data-theme="light"] .orb-icon,
+html[data-style="lite"][data-theme="light"] .orb-wrap.is-live .orb-icon {
+  color: var(--ink);
+}
+
+html[data-style="lite"] .live-dot,
+html[data-style="lite"] .pill-dot,
+html[data-style="lite"] .status-dot,
+html[data-style="lite"] .tab-dot,
+html[data-style="lite"] .log-dot {
+  box-shadow: none;
+}
+
+html[data-style="lite"] .tone-ok .pill-dot { background: #34b98a; }
+html[data-style="lite"] .tone-warn .pill-dot { background: #d69334; }
+html[data-style="lite"] .tone-error .pill-dot { background: #e05b5b; }
+html[data-style="lite"] .status-dot.on { background: #34b98a; }
+html[data-style="lite"] .status-dot.checking { background: #d69334; }
+html[data-style="lite"] .status-dot.off { background: #e05b5b; }
+
+html[data-style="lite"] .live-badge {
+  background: #2fa57d;
+  color: #ffffff;
+}
+
+html[data-style="lite"] .node-card.is-selected,
+html[data-style="lite"][data-theme="light"] .node-card.is-selected {
+  border-color: var(--accent);
+}
+
+html[data-style="lite"] .node-orb {
+  background: var(--glass-chip) !important;
+  color: var(--ink);
+  border: 1px solid var(--stroke);
+}
+
+html[data-style="lite"] .failover-row,
+html[data-style="lite"][data-theme="light"] .failover-row {
+  background: var(--glass-chip);
+  border: 1px solid var(--stroke-soft);
+}
+
+html[data-style="lite"] .proto-chip,
+html[data-style="lite"][data-theme="light"] .proto-chip {
+  background: var(--glass-chip);
+  border-color: var(--stroke);
+}
+
+html[data-style="lite"] .node-remove,
+html[data-style="lite"][data-theme="light"] .node-remove {
+  background: var(--glass-chip);
+  border-color: var(--stroke);
+  color: var(--ink-2);
+}
+
+html[data-style="lite"] .node-remove:hover { color: var(--red); }
+
+html[data-style="lite"] .path-orb.is-live,
+html[data-style="lite"][data-theme="light"] .path-orb.is-live {
+  background: var(--glass-chip);
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+html[data-style="lite"] .path-line.is-live {
+  background: var(--accent);
+}
+
+html[data-style="lite"] .segmented {
+  background: var(--track-bg);
+  border: 1px solid var(--stroke);
+}
+
+html[data-style="lite"] .seg-pill { display: none; }
+
+html[data-style="lite"] .seg-btn.is-active {
+  background: var(--pill-bg);
+  color: var(--ink);
+}
+
+html[data-style="lite"] .switch,
+html[data-style="lite"][data-theme="light"] .switch {
+  background: var(--switch-off);
+  border-color: var(--stroke-strong);
+}
+
+html[data-style="lite"] .switch-knob,
+html[data-style="lite"][data-theme="light"] .switch-knob {
+  background: #f4f7fc;
+}
+
+html[data-style="lite"] .tab-pill,
+html[data-style="lite"][data-theme="light"] .tab-pill {
+  background: var(--pill-bg);
+  border: 1px solid var(--stroke);
+  transform: none;
+}
+
+html[data-style="lite"] .tab-btn.is-active .tab-pill { transform: none; }
+
+html[data-style="lite"] .input:focus,
+html[data-style="lite"] .textarea:focus,
+html[data-style="lite"][data-theme="light"] .input:focus,
+html[data-style="lite"][data-theme="light"] .textarea:focus {
+  border-color: var(--accent);
+  background: var(--input-bg);
+}
+
+html[data-style="lite"] .country-flag {
+  background: var(--glass-chip);
+  border: 1px solid var(--stroke);
+}
+
+html[data-style="lite"] .inline-flag .flag-badge { background: transparent; }
+
+html[data-style="lite"] .tint-cyan { background: #276f91; }
+html[data-style="lite"] .tint-violet { background: #5b51a8; }
+html[data-style="lite"] .tint-pink { background: #9b4883; }
+html[data-style="lite"] .tint-mint { background: #27836a; }
+html[data-style="lite"] .tint-amber { background: #9c6a2e; }
+html[data-style="lite"] .tint-slate { background: #52627f; }
+
+html[data-style="lite"][data-theme="light"] .tint-cyan { background: #d4eef7; color: #0b6486; }
+html[data-style="lite"][data-theme="light"] .tint-violet { background: #e4e1fb; color: #4a3cb0; }
+html[data-style="lite"][data-theme="light"] .tint-pink { background: #fae1f2; color: #9c2f7a; }
+html[data-style="lite"][data-theme="light"] .tint-mint { background: #d6f2e7; color: #0a7157; }
+html[data-style="lite"][data-theme="light"] .tint-amber { background: #fae9d2; color: #8a5818; }
+html[data-style="lite"][data-theme="light"] .tint-slate { background: #e2e8f2; color: #3c4c69; }
+
+/* No hover or press motion. */
+html[data-style="lite"] :is(.btn, .icon-btn, .route-card, .node-main, .tab-btn, .seg-btn, .setting-row.pressable, .node-remove, .mini-btn, .switch, .orb-btn):active {
+  transform: none;
+}
+
+html[data-style="lite"] .setting-row.pressable:active,
+html[data-style="lite"][data-theme="light"] .setting-row.pressable:active {
+  background: transparent;
+}
+
 /* ---------- reduced motion ---------- */
 
 @media (prefers-reduced-motion: reduce) {
@@ -2221,4 +2700,10 @@ html[data-theme="light"] .splash-pulse {
   .stat-value { font-size: 15px; }
   .top-row { padding-right: 106px; }
   .tab-btn { font-size: 12.5px; gap: 5px; }
+  .country-card { padding: 14px 15px; }
+  .country-name { font-size: 15.5px; }
+  .country-sub { font-size: 11.5px; }
+  .seg-btn { font-size: 12px; padding-left: 3px; padding-right: 3px; }
+  .seg-btn-row { gap: 4px; }
+  .seg-note { font-size: 11.5px; }
 }

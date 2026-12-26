@@ -28,16 +28,15 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-// Callbacks from the tunnel service back to the controller. Everything is
-// fire-and-forget and exceptions are swallowed so a tearing-down service
-// can never crash the app.
+// Callbacks from the tunnel service back to the controller. Fire-and-forget;
+// I swallow exceptions so a tearing-down service cannot crash the app.
 object EngineBus {
     interface Listener {
         fun onEngineStarted(nodeId: String)
         fun onEngineFailed(nodeId: String, message: String)
         fun onEngineStopped(nodeId: String?)
         fun onEngineDropped(nodeId: String, message: String)
-        fun onEngineColo(nodeId: String, colo: String) {
+        fun onEngineColo(nodeId: String, colo: String, country: String?) {
         }
     }
 
@@ -72,17 +71,16 @@ object EngineBus {
         }
     }
 
-    fun colo(nodeId: String, colo: String) {
+    fun colo(nodeId: String, colo: String, country: String? = null) {
         try {
-            listener?.onEngineColo(nodeId, colo)
+            listener?.onEngineColo(nodeId, colo, country)
         } catch (_: Throwable) {
         }
     }
 }
 
-// Foreground VpnService that owns the TUN interface, hev-socks5-tunnel and
-// the Xray-core loop. The controller talks to it through intents and
-// EngineBus callbacks.
+// Foreground VpnService: TUN interface, hev-socks5-tunnel and the Xray loop.
+// The controller reaches it with intents + EngineBus callbacks.
 class MeshVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.cyberrage.meshvpn.action.START"
@@ -93,11 +91,16 @@ class MeshVpnService : VpnService() {
         const val CHANNEL_ID = "mesh_vpn"
         const val NOTIF_ID = 1001
         private val AETHER_COLO_RE = Regex("""\bvia\s+([A-Z]{3})\b""")
+        private val AETHER_EXIT_RE = Regex("""gool\s+exit:\s*[^,\r\n]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b""")
 
         // I keep these readable so the controller can poll traffic and health
         // without binding to the service instance.
         @Volatile
         var activeCore: CoreController? = null
+
+        // Xray's local SOCKS port. The controller probes WARP through it.
+        @Volatile
+        var activeSocksPort: Int = 0
 
         @Volatile
         var engineAlive: Boolean = false
@@ -162,6 +165,9 @@ class MeshVpnService : VpnService() {
 
     @Volatile
     private var lastAetherColo: String? = null
+
+    @Volatile
+    private var lastAetherCountry: String? = null
     private val aetherLogLock = Any()
     private val aetherLines = mutableListOf<String>()
 
@@ -244,6 +250,7 @@ class MeshVpnService : VpnService() {
             }
         } catch (_: Throwable) {
         }
+        activeSocksPort = 0
         executor.shutdownNow()
         instance = null
         super.onDestroy()
@@ -319,6 +326,8 @@ class MeshVpnService : VpnService() {
         aetherListening = false
         aetherDropSent = false
         lastAetherColo = null
+        lastAetherCountry = null
+        activeSocksPort = 0
         runningNodeId = node.id
 
         val engineDir = File(filesDir, "engine").apply { mkdirs() }
@@ -353,6 +362,7 @@ class MeshVpnService : VpnService() {
             val hevYaml = buildHevConfig(socksPort)
             xrayFile.writeText(xrayJson)
             hevFile.writeText(hevYaml)
+            activeSocksPort = socksPort
         } catch (err: Throwable) {
             failStart(node.id, "Could not prepare the tunnel: ${redact(err.message ?: "unknown error")}")
             return
@@ -418,8 +428,8 @@ class MeshVpnService : VpnService() {
             return
         }
         hevStarted = true
-        // TProxyStartService only means the thread was created; give hev a
-        // moment to parse the YAML and confirm it is actually running.
+        // TProxyStartService only means the thread started. I give hev a
+        // moment to parse the YAML and confirm it is running.
         var hevAlive = false
         try {
             Thread.sleep(180)
@@ -466,10 +476,13 @@ class MeshVpnService : VpnService() {
             if (version.isNotEmpty()) Log.d("MeshCore", version)
         }
         EngineBus.started(node.id)
-        // Aether may have logged its colo before the controller was ready.
+        // Aether may have logged its exit before the controller was ready.
         if (node.kind == "warp") {
             val colo = lastAetherColo
-            if (!colo.isNullOrEmpty()) EngineBus.colo(node.id, colo)
+            val country = lastAetherCountry
+            if (!colo.isNullOrEmpty() || !country.isNullOrEmpty()) {
+                EngineBus.colo(node.id, colo.orEmpty(), country)
+            }
         }
     }
 
@@ -496,6 +509,7 @@ class MeshVpnService : VpnService() {
     }
 
     private fun stopCoreAndHev() {
+        activeSocksPort = 0
         aetherStopping = true
         if (hevStarted) {
             try {
@@ -529,12 +543,13 @@ class MeshVpnService : VpnService() {
         aetherListening = false
         aetherDropSent = false
         lastAetherColo = null
+        lastAetherCountry = null
         synchronized(aetherLogLock) { aetherLines.clear() }
         val config = File(aetherDir, "warp-masque.toml")
         val proc = ProcessBuilder(
             binary.absolutePath,
-            // gool = WireGuard inside MASQUE through a foreign NAT64, so the
-            // exit IP is outside Iran instead of tagging the session as IR.
+            // gool = WireGuard inside MASQUE through a foreign NAT64. Exit IP
+            // stays outside Iran instead of tagging the session as IR.
             "--gool",
             "--turbo",
             "-4",
@@ -562,10 +577,16 @@ class MeshVpnService : VpnService() {
             while (true) {
                 val line = reader.readLine() ?: break
                 rememberAetherLine(line)
-                val colo = AETHER_COLO_RE.find(line)?.groupValues?.get(1)
-                if (!colo.isNullOrEmpty() && colo != lastAetherColo) {
-                    lastAetherColo = colo
-                    EngineBus.colo(nodeId, colo)
+                val exit = AETHER_EXIT_RE.find(line)
+                val exitCountry = exit?.groupValues?.get(1)?.takeIf { it != "XX" && Regex("^[A-Z]{2}$").matches(it) }
+                val exitColo = exit?.groupValues?.get(2)?.takeIf { Regex("^[A-Z]{3}$").matches(it) }
+                val colo = exitColo ?: AETHER_COLO_RE.find(line)?.groupValues?.get(1)?.takeIf { Regex("^[A-Z]{3}$").matches(it) }
+                val coloChanged = !colo.isNullOrEmpty() && colo != lastAetherColo
+                val countryChanged = !exitCountry.isNullOrEmpty() && exitCountry != lastAetherCountry
+                if (coloChanged) lastAetherColo = colo
+                if (countryChanged) lastAetherCountry = exitCountry
+                if (coloChanged || countryChanged) {
+                    EngineBus.colo(nodeId, lastAetherColo.orEmpty(), lastAetherCountry)
                 }
             }
         } catch (_: Throwable) {

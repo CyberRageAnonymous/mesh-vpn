@@ -5,6 +5,7 @@ import {
   Copy,
   Eraser,
   ExternalLink,
+  Feather,
   Globe,
   Monitor,
   Moon,
@@ -13,11 +14,18 @@ import {
   ScrollText,
   ShieldAlert,
   Shuffle,
+  Sparkles,
   Sun,
   Wind,
   type LucideIcon,
 } from "lucide-react";
-import type { DnsSetting, MeshState, Settings as SettingsType, ThemeSetting } from "../types";
+import type {
+  DnsSetting,
+  MeshState,
+  Settings as SettingsType,
+  StyleSetting,
+  ThemeSetting,
+} from "../types";
 import type { MeshActions } from "../hooks/useMesh";
 import { LogoMark } from "../components/Logo";
 import { Segmented, Switch } from "../components/Controls";
@@ -52,6 +60,7 @@ export function SettingsScreen({
   const updating = actions.isPending("updateSettings");
   const resetting = actions.isPending("resetTraffic");
 
+  const setStyle = (style: StyleSetting) => void actions.updateSettings({ style });
   const setTheme = (theme: ThemeSetting) => void actions.updateSettings({ theme });
   const setDns = (dns: DnsSetting) => void actions.updateSettings({ dns });
 
@@ -77,16 +86,34 @@ export function SettingsScreen({
           <span className="section-label">Appearance</span>
         </div>
         <div className="card-body-pad">
-          <Segmented<ThemeSetting>
-            ariaLabel="Theme"
-            value={state.settings.theme}
-            onChange={setTheme}
-            options={[
-              { value: "system", label: (<><Monitor size={15} aria-hidden="true" /> System</>) },
-              { value: "dark", label: (<><Moon size={15} aria-hidden="true" /> Dark</>) },
-              { value: "light", label: (<><Sun size={15} aria-hidden="true" /> Light</>) },
-            ]}
-          />
+          <div className="seg-group">
+            <div className="field-label">Visual style</div>
+            <Segmented<StyleSetting>
+              ariaLabel="Visual style"
+              value={state.settings.style}
+              onChange={setStyle}
+              options={[
+                { value: "lite", label: (<><Feather size={15} aria-hidden="true" /> Lite</>) },
+                { value: "glass", label: (<><Sparkles size={15} aria-hidden="true" /> Liquid Glass</>) },
+              ]}
+            />
+            <p className="seg-note">
+              Lite stays flat and fast on weaker phones. Liquid Glass adds blur, glow and motion.
+            </p>
+          </div>
+          <div className="seg-group">
+            <div className="field-label">Color theme</div>
+            <Segmented<ThemeSetting>
+              ariaLabel="Theme"
+              value={state.settings.theme}
+              onChange={setTheme}
+              options={[
+                { value: "system", label: (<><Monitor size={15} aria-hidden="true" /> System</>) },
+                { value: "dark", label: (<><Moon size={15} aria-hidden="true" /> Dark</>) },
+                { value: "light", label: (<><Sun size={15} aria-hidden="true" /> Light</>) },
+              ]}
+            />
+          </div>
         </div>
       </section>
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fetches the official sing-box CLI for the target platform into resources/bin.
+// I download sing-box into resources/bin for the target platform.
 // Usage: node scripts/fetch-core.mjs [--platform linux|darwin|win32] [--arch x64|arm64] [--force]
 
 import { createHash } from "node:crypto";

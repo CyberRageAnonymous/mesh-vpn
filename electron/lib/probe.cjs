@@ -1,0 +1,219 @@
+// I time a tiny HTTPS trace request through WARP's local SOCKS port. The
+// round trip is the ping, and loc/colo in the body say where traffic exits.
+
+const net = require("node:net");
+const tls = require("node:tls");
+
+const TRACE_HOST = "www.cloudflare.com";
+const DEFAULT_TIMEOUT_MS = 6000;
+const USER_AGENT = "MeshVPN/0.1.0";
+
+function field(text, name) {
+  const match = new RegExp(`(?:^|\\n)${name}=([^\\s\\r]+)`).exec(text);
+  return match ? match[1] : null;
+}
+
+// loc and colo each work alone. loc=XX can still leave a good colo and the
+// other way round; only when both are missing do I return null.
+function parseTrace(text) {
+  const body = String(text ?? "");
+  const rawLoc = field(body, "loc");
+  const rawColo = field(body, "colo");
+  const loc = rawLoc && /^[A-Z]{2}$/.test(rawLoc) && rawLoc !== "XX" ? rawLoc : null;
+  const colo = rawColo && /^[A-Z]{3}$/.test(rawColo) ? rawColo : null;
+  return loc || colo ? { loc, colo } : null;
+}
+
+function decodeChunked(buffer) {
+  const parts = [];
+  let offset = 0;
+  for (;;) {
+    const lineEnd = buffer.indexOf("\r\n", offset);
+    if (lineEnd === -1) return null;
+    const sizeText = buffer.toString("ascii", offset, lineEnd).split(";")[0].trim();
+    const size = Number.parseInt(sizeText, 16);
+    if (!Number.isFinite(size) || size < 0) throw new Error("Bad chunked trace response.");
+    if (size === 0) return Buffer.concat(parts);
+    const dataStart = lineEnd + 2;
+    if (buffer.length < dataStart + size + 2) return null;
+    parts.push(buffer.subarray(dataStart, dataStart + size));
+    offset = dataStart + size + 2;
+  }
+}
+
+function socksProbe(socksPort, options = {}) {
+  const port = Number(socksPort);
+  const requested = Number(options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_TIMEOUT_MS;
+
+  return new Promise((resolve, reject) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      reject(new Error("WARP probe needs a valid SOCKS port."));
+      return;
+    }
+
+    const startedAt = Date.now();
+    let socket = null;
+    let tlsSocket = null;
+    let settled = false;
+    let stage = "connect";
+    let buffer = Buffer.alloc(0);
+    const chunks = [];
+
+    const timer = setTimeout(() => fail(new Error("WARP probe timed out.")), timeoutMs);
+    timer.unref?.();
+
+    function cleanup() {
+      clearTimeout(timer);
+      try { tlsSocket?.destroy(); } catch { /* already gone */ }
+      if (tlsSocket !== socket) {
+        try { socket?.destroy(); } catch { /* already gone */ }
+      }
+    }
+
+    function fail(err) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err || "WARP probe failed.")));
+    }
+
+    function succeed(value) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    }
+
+    function completeBody(ended) {
+      if (!chunks.length) return ended ? fail(new Error("WARP probe got no trace response.")) : undefined;
+      const raw = Buffer.concat(chunks);
+      const headerEnd = raw.indexOf("\r\n\r\n");
+      if (headerEnd === -1) {
+        if (ended) fail(new Error("WARP probe got a truncated trace response."));
+        return undefined;
+      }
+      const head = raw.toString("ascii", 0, headerEnd);
+      const status = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(head);
+      if (!status) return fail(new Error("WARP probe got a bad trace response."));
+      if (status[1] !== "200") return fail(new Error(`WARP probe trace returned HTTP ${status[1]}.`));
+
+      const afterHead = raw.subarray(headerEnd + 4);
+      let body = null;
+      if (/^transfer-encoding:\s*.*chunked/im.test(head)) {
+        try {
+          body = decodeChunked(afterHead);
+        } catch (err) {
+          return fail(err);
+        }
+        if (!body && ended) return fail(new Error("WARP probe got a truncated trace response."));
+      } else {
+        const lengthMatch = /^content-length:\s*(\d+)\s*$/im.exec(head);
+        if (lengthMatch) {
+          const length = Number(lengthMatch[1]);
+          if (afterHead.length >= length) body = afterHead.subarray(0, length);
+          else if (ended) return fail(new Error("WARP probe got a truncated trace response."));
+        } else if (ended) {
+          body = afterHead;
+        }
+      }
+      if (!body) return undefined;
+
+      const parsed = parseTrace(body.toString("utf8"));
+      return succeed({
+        pingMs: Math.max(0, Math.round(Date.now() - startedAt)),
+        country: parsed?.loc ?? null,
+        colo: parsed?.colo ?? null,
+      });
+    }
+
+    function upgradeToTls(extra) {
+      stage = "tls";
+      socket.removeAllListeners("data");
+      // Anything past the SOCKS reply belongs to TLS. I put it back before the
+      // upgrade so the handshake never loses those first bytes.
+      const leftover = extra && extra.length ? Buffer.from(extra) : null;
+      if (leftover) socket.unshift(leftover);
+      try {
+        const tlsOptions = { socket, servername: TRACE_HOST };
+        if (options.ca) tlsOptions.ca = options.ca;
+        tlsSocket = tls.connect(tlsOptions);
+      } catch (err) {
+        return fail(err);
+      }
+      tlsSocket.once("error", fail);
+      tlsSocket.on("secureConnect", () => {
+        tlsSocket.write(
+          `GET /cdn-cgi/trace HTTP/1.1\r\nHost: ${TRACE_HOST}\r\nUser-Agent: ${USER_AGENT}\r\nConnection: close\r\n\r\n`,
+        );
+      });
+      tlsSocket.on("data", (data) => {
+        chunks.push(data);
+        completeBody(false);
+      });
+      tlsSocket.on("end", () => completeBody(true));
+      tlsSocket.on("close", () => {
+        if (!settled) completeBody(true);
+      });
+      return undefined;
+    }
+
+    function handleConnectReply() {
+      if (buffer.length < 4) return;
+      if (buffer[0] !== 0x05) return fail(new Error("WARP probe got a bad SOCKS reply."));
+      if (buffer[1] !== 0x00) return fail(new Error(`WARP SOCKS CONNECT failed (${buffer[1]}).`));
+      const atyp = buffer[3];
+      let addrLength;
+      if (atyp === 0x01) addrLength = 4;
+      else if (atyp === 0x03) {
+        if (buffer.length < 5) return;
+        addrLength = 1 + buffer[4];
+      } else if (atyp === 0x04) addrLength = 16;
+      else return fail(new Error("WARP probe got an unknown SOCKS address type."));
+      const total = 4 + addrLength + 2;
+      if (buffer.length < total) return;
+      const extra = buffer.subarray(total);
+      buffer = Buffer.alloc(0);
+      upgradeToTls(extra);
+    }
+
+    socket = net.connect({ host: "127.0.0.1", port });
+    socket.once("error", fail);
+    socket.on("close", () => {
+      if (settled || stage === "tls") return;
+      fail(new Error("WARP probe connection closed early."));
+    });
+    socket.once("connect", () => {
+      stage = "greeting";
+      socket.write(Buffer.from([0x05, 0x01, 0x00]));
+    });
+    socket.on("data", (chunk) => {
+      if (settled) return;
+      try {
+        buffer = Buffer.concat([buffer, chunk]);
+        if (stage === "greeting") {
+          if (buffer.length < 2) return;
+          if (buffer[0] !== 0x05 || buffer[1] !== 0x00) {
+            fail(new Error("WARP SOCKS server refused the no-auth greeting."));
+            return;
+          }
+          buffer = Buffer.from(buffer.subarray(2));
+          stage = "connectReply";
+          const host = Buffer.from(TRACE_HOST, "utf8");
+          socket.write(Buffer.concat([
+            Buffer.from([0x05, 0x01, 0x00, 0x03, host.length]),
+            host,
+            Buffer.from([0x01, 0xbb]),
+          ]));
+          if (buffer.length) handleConnectReply();
+          return;
+        }
+        if (stage === "connectReply") handleConnectReply();
+      } catch (err) {
+        fail(err);
+      }
+    });
+  });
+}
+
+module.exports = { parseTrace, socksProbe, DEFAULT_TIMEOUT_MS };

@@ -15,6 +15,7 @@ import {
 import type { MeshNode, MeshState, NodeHealth } from "../types";
 import type { MeshActions } from "../hooks/useMesh";
 import { Switch } from "../components/Controls";
+import { Flag } from "../components/Flag";
 import { formatPing, nodeHue, nodeInitials, timeAgo } from "../format";
 import type { AddKind } from "../types";
 
@@ -130,16 +131,27 @@ function WarpCard({
   node,
   selected,
   live,
+  pingMs,
+  country,
   onSelect,
 }: {
   node: MeshNode;
   selected: boolean;
   live: boolean;
+  pingMs: number | null;
+  country: string | null;
   onSelect: () => void;
 }) {
-  // I keep WARP separate from my relays. It is built in, so I never probe
-  // it, ping it, or offer to remove it.
-  const statusText = live ? "Connected" : selected ? "Ready · no setup" : "Free · built in";
+  // I keep WARP separate from my relays. It is built in, so I never
+  // health-probe it or offer to remove it. While it is live the tunnel probe
+  // pings it and reports the exit country like any other node.
+  const statusText = live
+    ? pingMs != null
+      ? `Connected · ${formatPing(pingMs)}`
+      : "Connected"
+    : selected
+      ? "Ready · no setup"
+      : "Built in · no setup";
   return (
     <article className={`glass node-card${selected ? " is-selected" : ""}`}>
       <button
@@ -168,6 +180,11 @@ function WarpCard({
           </span>
           <span className="node-status">
             <span className="status-dot on" aria-hidden="true" />
+            {live && country ? (
+              <span className="inline-flag">
+                <Flag code={country} size={15} />
+              </span>
+            ) : null}
             {statusText}
           </span>
         </span>
@@ -178,8 +195,8 @@ function WarpCard({
         ) : null}
       </button>
       <div className="node-foot">
-        <span className="proto-chip">FREE</span>
         <span className="proto-chip">WARP</span>
+        <span className="proto-chip">GOOL</span>
         <span className="proto-chip">BUILT IN</span>
       </div>
     </article>
@@ -327,6 +344,8 @@ export function MeshScreen({
                 node={warpNode}
                 selected={state.activeNodeId === warpNode.id}
                 live={state.status === "connected" && state.traffic.activeNodeId === warpNode.id}
+                pingMs={state.status === "connected" && state.traffic.activeNodeId === warpNode.id ? state.traffic.pingMs : null}
+                country={state.status === "connected" && state.traffic.activeNodeId === warpNode.id ? state.traffic.country : null}
                 onSelect={() => handleSelect(warpNode.id)}
               />
             </div>

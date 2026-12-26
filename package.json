@@ -22,6 +22,7 @@
     "dist:mac": "npm run build:ui && electron-builder --mac"
   },
   "dependencies": {
+    "flag-icons": "^7.10.0",
     "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

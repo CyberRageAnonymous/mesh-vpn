@@ -8,9 +8,8 @@ import type {
   ToastTone,
 } from "../types";
 
-// Single store for the whole app. The host owns the truth: every mutating
-// RPC returns the full MeshState, and the host also broadcasts state
-// events. We just keep the latest copy and hand out actions.
+// One store for the UI. Host sends full state on every mutating RPC and
+// state event; I just keep the latest copy and hand out actions.
 
 let toastSeq = 0;
 

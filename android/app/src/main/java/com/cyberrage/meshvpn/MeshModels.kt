@@ -6,9 +6,8 @@ import org.json.JSONObject
 // User-facing failure: the message is safe to show as-is.
 class MeshException(message: String) : Exception(message)
 
-// Plain data holders that match the state shape in docs/CONTRACT.md.
-// I keep them separate from the controller so serialization is easy to
-// audit in one place.
+// State data classes kept out of the controller so JSON serialization is
+// all in one file.
 
 data class MeshNode(
     val id: String,
@@ -90,6 +89,7 @@ data class NodeHealth(
 
 data class Settings(
     val theme: String = "system",
+    val style: String = "lite",
     val autoConnect: Boolean = false,
     val smartRoute: Boolean = true,
     val autoFailover: Boolean = true,
@@ -99,6 +99,7 @@ data class Settings(
     fun toJson(): JSONObject {
         val out = JSONObject()
         out.put("theme", theme)
+        out.put("style", style)
         out.put("autoConnect", autoConnect)
         out.put("smartRoute", smartRoute)
         out.put("autoFailover", autoFailover)
@@ -120,6 +121,8 @@ data class TrafficStats(
     val totalDown: Long = 0,
     val error: String? = null,
     val colo: String? = null,
+    val pingMs: Long? = null,
+    val country: String? = null,
 ) {
     fun toJson(): JSONObject {
         val out = JSONObject()
@@ -134,6 +137,8 @@ data class TrafficStats(
         out.put("totalDown", totalDown)
         out.put("error", error ?: JSONObject.NULL)
         out.put("colo", colo ?: JSONObject.NULL)
+        out.put("pingMs", pingMs ?: JSONObject.NULL)
+        out.put("country", country ?: JSONObject.NULL)
         return out
     }
 }
@@ -224,8 +229,8 @@ class MeshState {
     }
 }
 
-// Small JSON helpers so nullable contract fields come out as explicit nulls
-// instead of disappearing from the object.
+// Keep nullable contract fields as explicit nulls in JSON instead of
+// dropping them.
 
 internal fun JSONObject.putNullable(key: String, value: Any?): JSONObject =
     put(key, value ?: JSONObject.NULL)

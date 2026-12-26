@@ -1,13 +1,11 @@
 import { createMockHost } from "./mockHost";
 import type { MeshState } from "./types";
 
-// The one place that knows how the UI talks to a host.
-//
-// Real hosts (Electron / Android) inject window.MeshHost and call back
-// through window.__meshResolve / window.__meshEvent. In a plain browser
-// there is no host, so we fall back to the demo host in mockHost.ts —
-// same protocol, same shapes. The globals are always installed before
-// the first RPC goes out.
+// All host RPCs live here. Real hosts (Electron / Android) inject
+// window.MeshHost and answer through window.__meshResolve /
+// window.__meshEvent. In a plain browser I fall back to the demo host in
+// mockHost.ts, same protocol and shapes. Globals are set up before the
+// first call goes out.
 
 interface MeshHostLike {
   postMessage: (json: string) => void;

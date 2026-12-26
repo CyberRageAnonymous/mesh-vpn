@@ -2,11 +2,10 @@ import "./nativeHost";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "@fontsource-variable/inter/index.css";
+// Offline flag sprites for the exit-country section. flag-icons is MIT.
+import "flag-icons/css/flag-icons.min.css";
 import "./styles.css";
-import { installLiquidGlass } from "./liquidGlass";
 import App from "./App";
-
-installLiquidGlass();
 
 const rootEl = document.getElementById("root");
 if (!rootEl) throw new Error("Root element is missing.");

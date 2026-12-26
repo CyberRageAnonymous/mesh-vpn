@@ -63,15 +63,15 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
     throw new VlessParseError("header too short");
   }
   if (data.byteLength > MAX_HEADER_SIZE) {
-    // We only reject based on the actual buffer here; callers should also cap reads.
-    // A valid header is always much smaller than this.
+    // I only check the buffer I got. Callers should cap reads too; a valid
+    // header is always much smaller than this.
   }
 
   let offset = 0;
   const version = data[offset];
   offset += 1;
 
-  // VLESS version is 0. I reject anything else so we don't guess.
+  // VLESS version is 0. I reject anything else so I don't guess.
   if (version !== 0) {
     throw new VlessParseError(`unsupported version ${version}`);
   }
@@ -90,7 +90,7 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
   if (addonsLen > 255 || offset + addonsLen > MAX_HEADER_SIZE) {
     throw new VlessParseError("addons too large");
   }
-  // Skip addons; we don't use them.
+  // Skip addons. Mesh does not use them.
   offset += addonsLen;
 
   if (offset >= data.byteLength) {
