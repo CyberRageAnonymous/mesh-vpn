@@ -182,7 +182,7 @@ function createWindow() {
       if (process.env.MESH_NO_AUTOCONNECT !== "1") {
         setTimeout(() => {
           if (controller) controller.autoConnect().catch(() => {});
-        }, 500);
+        }, 50);
       }
     }
   });

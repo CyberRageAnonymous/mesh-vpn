@@ -17,6 +17,14 @@ const {
   aetherLogTail,
   aetherDataDir,
   masqueConfigPath,
+  lastConnPath,
+  peerStatePath,
+  isPeerAddress,
+  parseLastPeer,
+  readLastPeer,
+  readPinnedPeer,
+  rememberPinnedPeer,
+  PEER_READY_TIMEOUT_MS,
   WARP_READY_TIMEOUT_MS,
 } = require("../lib/engine.cjs");
 const {
@@ -91,6 +99,8 @@ test("TUN config has the right inbound, TLS and DNS settings", () => {
   assert.equal(cfg.outbounds[0].transport.headers.Host, "edge.example.workers.dev");
   assert.equal(cfg.dns.servers[0].server, "1.1.1.1");
   assert.equal(cfg.dns.servers[0].detour, "proxy");
+  assert.equal(cfg.dns.final, "remote");
+  assert.equal(cfg.dns.strategy, "ipv4_only");
   assert.equal(cfg.route.default_domain_resolver, "remote");
   assert.equal(cfg.route.auto_detect_interface, true);
   assert.equal(cfg.route.find_process, undefined);
@@ -98,6 +108,8 @@ test("TUN config has the right inbound, TLS and DNS settings", () => {
   assert.deepEqual(cfg.route.rules, [
     { action: "hijack-dns", port: 53 },
     { ip_is_private: true, outbound: "direct" },
+    { network: "udp", action: "reject" },
+    { ip_version: 6, action: "reject" },
   ]);
   assert.equal(cfg.experimental.clash_api.external_controller, "127.0.0.1:9099");
   assert.ok(cfg.experimental.clash_api.secret.length >= 16);
@@ -121,6 +133,8 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   assert.deepEqual(relay.route.rules, [
     { action: "hijack-dns", port: 53 },
     { ip_is_private: true, outbound: "direct" },
+    { network: "udp", action: "reject" },
+    { ip_version: 6, action: "reject" },
   ]);
 
   const warp = buildConfig(
@@ -139,6 +153,8 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   });
   assert.deepEqual(warp.route.rules[1], { action: "hijack-dns", port: 53 });
   assert.deepEqual(warp.route.rules[2], { ip_is_private: true, outbound: "direct" });
+  assert.deepEqual(warp.route.rules[3], { ip_version: 6, action: "reject" });
+  assert.equal(warp.dns.strategy, "ipv4_only");
   const check = checkConfig(warp);
   assert.equal(check.ok, true, check.output);
 
@@ -151,7 +167,11 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   assert.equal(proxy.inbounds[0].listen_port, 17890);
   assert.equal(proxy.route.find_process, undefined);
   assert.equal(proxy.route.rules.some((rule) => rule.process_name), false);
-  assert.deepEqual(proxy.route.rules[0], { action: "hijack-dns", port: 53 });
+  assert.deepEqual(proxy.route.rules, [
+    { action: "hijack-dns", port: 53 },
+    { ip_is_private: true, outbound: "direct" },
+    { ip_version: 6, action: "reject" },
+  ]);
   assert.equal(checkConfig(proxy).ok, true);
 });
 
@@ -262,7 +282,7 @@ test("WARP config routes through Aether SOCKS5 and passes sing-box check for TUN
   }
 });
 
-test("Aether args, paths and WARP timeout match the contract", () => {
+test("Aether args, paths and WARP timeout match the contract", (t) => {
   const args = buildAetherArgs({ port: 19876, configPath: "/tmp/mesh/aether/warp-masque.toml", country: "GB" });
   assert.deepEqual(args, [
     "--gool",
@@ -307,7 +327,52 @@ test("Aether args, paths and WARP timeout match the contract", () => {
   assert.equal(defaultArgs[defaultArgs.indexOf("--nat64") + 1], "NL");
   assert.equal(aetherDataDir("/tmp/mesh"), path.join("/tmp/mesh", "aether"));
   assert.equal(masqueConfigPath("/tmp/mesh"), path.join("/tmp/mesh", "aether", "warp-masque.toml"));
+  assert.equal(lastConnPath("/tmp/mesh"), path.join("/tmp/mesh", "aether", "warp-masque-lastconn.toml"));
   assert.equal(WARP_READY_TIMEOUT_MS, 90000);
+  assert.equal(PEER_READY_TIMEOUT_MS, 12000);
+  const peerArgs = buildAetherArgs({
+    port: 19876,
+    configPath: "/tmp/mesh/aether/warp-masque.toml",
+    country: "IR",
+    peer: "162.159.199.1:8443",
+  });
+  assert.equal(peerArgs[peerArgs.indexOf("--peer") + 1], "162.159.199.1:8443");
+  assert.equal(peerArgs[peerArgs.indexOf("--startup-secs") + 1], "8");
+  assert.equal(peerArgs[peerArgs.indexOf("--exit-loc") + 1], "IR");
+  assert.throws(
+    () => buildAetherArgs({ port: 19876, configPath: "x", country: "IR", peer: "not-an-ip:443" }),
+    /Aether peer must be an ip:port address/,
+  );
+  assert.equal(isPeerAddress("162.159.199.1:8443"), true);
+  assert.equal(isPeerAddress("[2606:4700::1]:8443"), true);
+  assert.equal(isPeerAddress("1.2.3.4:0"), false);
+  assert.equal(isPeerAddress("1.2.3.999:443"), false);
+  assert.equal(
+    parseLastPeer('peer = "162.159.199.1:8443"\nprofile = "firewall"\ncarrier = "masque-h3"\n'),
+    "162.159.199.1:8443",
+  );
+  assert.equal(parseLastPeer('profile = "firewall"\n'), null);
+  assert.equal(parseLastPeer('peer = "bad"\n'), null);
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-peer-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(dir, "aether"), { recursive: true });
+    assert.equal(readLastPeer(dir), null);
+    fs.writeFileSync(lastConnPath(dir), 'peer = "162.159.199.1:8443"\n');
+    assert.equal(readLastPeer(dir), "162.159.199.1:8443");
+    assert.equal(peerStatePath(dir), path.join(dir, "aether", "mesh-peer.json"));
+    // No sidecar yet means no pin, so an upgrade can't reuse a stale gateway.
+    assert.equal(readPinnedPeer(dir, "NL"), null);
+    assert.equal(rememberPinnedPeer(dir, "NL"), "162.159.199.1:8443");
+    assert.equal(readPinnedPeer(dir, "NL"), "162.159.199.1:8443");
+    assert.equal(readPinnedPeer(dir, "IR"), null);
+    fs.writeFileSync(lastConnPath(dir), 'peer = "162.159.199.2:8443"\n');
+    assert.equal(readPinnedPeer(dir, "NL"), null);
+    assert.equal(rememberPinnedPeer(dir, "IR"), "162.159.199.2:8443");
+    assert.equal(readPinnedPeer(dir, "IR"), "162.159.199.2:8443");
+    fs.writeFileSync(lastConnPath(dir), "x".repeat(5000));
+    assert.equal(readLastPeer(dir), null);
+  }
   assert.throws(() => buildAetherArgs({ port: 0, configPath: "x" }), /valid loopback SOCKS port/);
   assert.throws(
     () => buildAetherArgs({ port: 19876, configPath: "x", country: "DE" }),

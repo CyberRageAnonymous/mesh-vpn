@@ -930,7 +930,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 }
             }
             return try {
-                future.get(95, TimeUnit.SECONDS)
+                future.get(120, TimeUnit.SECONDS)
             } catch (_: Exception) {
                 EngineStartResult(false, "The tunnel did not start in time.")
             }

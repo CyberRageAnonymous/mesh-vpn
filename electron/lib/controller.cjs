@@ -684,6 +684,7 @@ class MeshController {
     this._commit();
 
     let meta;
+    let startError = null;
     try {
       meta = await this.engine.start({
         node,
@@ -692,8 +693,30 @@ class MeshController {
         proxyOnly: this.proxyOnly,
       });
     } catch (err) {
+      startError = err;
+      if (this.engine.usedPeer) {
+        // The saved gateway is dead or rejected us. Drop the pin and scan again.
+        const firstMessage = redact(err?.message || "The saved WARP gateway did not start.");
+        this._log("warn", "Saved WARP gateway did not answer, scanning fresh.");
+        this._log("warn", firstMessage);
+        try {
+          meta = await this.engine.start({
+            node,
+            settings: { ...state.settings },
+            exitCountry: expectedCountry,
+            proxyOnly: this.proxyOnly,
+            usePeer: false,
+          });
+          startError = null;
+        } catch (retryErr) {
+          const freshMessage = redact(retryErr?.message || "Could not start the tunnel.");
+          startError = new Error(`${firstMessage} Fresh scan: ${freshMessage}`);
+        }
+      }
+    }
+    if (!meta) {
       await this._safeStopEngine();
-      const message = redact(err?.message || "Could not start the tunnel.");
+      const message = redact(startError?.message || "Could not start the tunnel.");
       state.status = "error";
       state.traffic.status = "error";
       state.traffic.activeNodeId = null;

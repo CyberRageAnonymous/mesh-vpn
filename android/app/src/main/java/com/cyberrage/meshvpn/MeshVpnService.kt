@@ -23,6 +23,7 @@ import libv2ray.Libv2ray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -91,6 +92,8 @@ class MeshVpnService : VpnService() {
         const val NOTIF_ID = 1001
         private val AETHER_COLO_RE = Regex("""\bvia\s+([A-Z]{3})\b""")
         private val AETHER_EXIT_RE = Regex("""(?:gool|masque)\s+exit:\s*[^,\r\n]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b""")
+        private const val AETHER_READY_TIMEOUT_MS = 90_000L
+        private const val PINNED_PEER_READY_TIMEOUT_MS = 12_000L
 
         // Kept readable so the controller can poll traffic and health without
         // binding to the service instance.
@@ -159,8 +162,18 @@ class MeshVpnService : VpnService() {
     @Volatile
     private var aetherListening = false
 
+    private class AetherReadyState {
+        val latch = CountDownLatch(1)
+
+        @Volatile
+        var ready = false
+    }
+
     @Volatile
-    private var aetherSocksReady = false
+    private var aetherReadyState: AetherReadyState? = null
+
+    @Volatile
+    private var aetherPinnedPeer = false
 
     @Volatile
     private var aetherExpectedCountry: String? = null
@@ -330,7 +343,8 @@ class MeshVpnService : VpnService() {
         stopEngineInternal(closeTun = true)
         aetherStopping = false
         aetherListening = false
-        aetherSocksReady = false
+        aetherReadyState = null
+        aetherPinnedPeer = false
         aetherExpectedCountry = null
         aetherDropSent = false
         lastAetherColo = null
@@ -427,15 +441,10 @@ class MeshVpnService : VpnService() {
             return
         }
         hevStarted = true
-        // TProxyStartService only means the thread started. I give hev a
-        // moment to parse the YAML and confirm it is running.
+        // TProxyStartService only means the thread started; poll until it
+        // confirms it parsed the YAML and is running.
         var hevAlive = false
-        try {
-            Thread.sleep(40)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        for (attempt in 0 until 20) {
+        for (attempt in 0 until 22) {
             val running = try {
                 TProxyService.TProxyIsRunning()
             } catch (_: Throwable) {
@@ -457,9 +466,34 @@ class MeshVpnService : VpnService() {
             return
         }
         if (node.kind == "warp") {
-            val proc = aetherProcess
-            val port = aetherPort
-            if (proc == null || port == null || !waitForAetherListening(proc, port)) {
+            var proc = aetherProcess
+            var port = aetherPort
+            var readyState = aetherReadyState
+            val pinned = aetherPinnedPeer
+            var ready = proc != null && port != null && readyState != null &&
+                waitForAetherListening(
+                    proc,
+                    readyState,
+                    if (pinned) PINNED_PEER_READY_TIMEOUT_MS else AETHER_READY_TIMEOUT_MS,
+                )
+            if (!ready && pinned) {
+                // Saved gateway is stale or rejected us. Drop the pin and scan
+                // fresh on the same loopback port the core already points at.
+                stopAether()
+                val binary = File(applicationInfo.nativeLibraryDir, "libaether.so")
+                val freshPort = try {
+                    spawnAether(node, binary, warpCountry, allowPeer = false, preferredPort = aetherPort)
+                } catch (err: Throwable) {
+                    failStart(node.id, "Could not start Aether WARP: ${redact(err.message ?: "unknown error")}")
+                    return
+                }
+                proc = aetherProcess
+                port = freshPort
+                readyState = aetherReadyState
+                ready = proc != null && readyState != null &&
+                    waitForAetherListening(proc, readyState, AETHER_READY_TIMEOUT_MS)
+            }
+            if (!ready || proc == null || port == null) {
                 failStart(node.id, aetherStartFailure(proc))
                 return
             }
@@ -467,6 +501,10 @@ class MeshVpnService : VpnService() {
             if (!proc.isAlive || aetherStopping) {
                 failStart(node.id, aetherStartFailure(proc))
                 return
+            }
+            val pinnedCountry = if (isWarpCountry(warpCountry)) warpCountry else DEFAULT_WARP_COUNTRY
+            if (!usesPsiphon(pinnedCountry)) {
+                rememberAetherPinnedPeer(File(filesDir, "aether"), pinnedCountry)
             }
         }
         engineAlive = true
@@ -541,7 +579,13 @@ class MeshVpnService : VpnService() {
 
     // ---- aether warp --------------------------------------------------------
 
-    private fun spawnAether(node: MeshNode, binary: File, country: String?): Int {
+    private fun spawnAether(
+        node: MeshNode,
+        binary: File,
+        country: String?,
+        allowPeer: Boolean = true,
+        preferredPort: Int? = null,
+    ): Int {
         // Aether checks --exit-loc before serving SOCKS and every 60s, so pin
         // the exit to the selected country. IR uses plain MASQUE (exits in
         // Iran). NL/GB/FI/US use a matching NAT64; the rest handshake through
@@ -557,10 +601,16 @@ class MeshVpnService : VpnService() {
             throw IllegalStateException("Aether Psiphon helper is missing in this build. Reinstall Mesh VPN or use NL, GB, FI, US or IR.")
         }
         val aetherDir = File(filesDir, "aether").apply { mkdirs() }
-        val port = findFreeLoopbackPort()
+        // Warm connects reuse the last good MASQUE gateway for the same
+        // country. Psiphon exits spend most of their time in the helper, so
+        // skip the pin there.
+        val peer = if (!psiphon && allowPeer) readAetherPinnedPeer(aetherDir, exitCountry) else null
+        val port = preferredPort ?: findFreeLoopbackPort()
         aetherStopping = false
         aetherListening = false
-        aetherSocksReady = false
+        val readyState = AetherReadyState()
+        aetherReadyState = readyState
+        aetherPinnedPeer = peer != null
         aetherExpectedCountry = exitCountry
         aetherDropSent = false
         lastAetherColo = null
@@ -582,6 +632,9 @@ class MeshVpnService : VpnService() {
         } else if (!plain) {
             args += listOf("--nat64", exitCountry)
         }
+        if (peer != null) {
+            args += listOf("--peer", peer, "--startup-secs", PINNED_PEER_STARTUP_SECS.toString())
+        }
         args += listOf(
             "--native-lib-dir",
             applicationInfo.nativeLibraryDir,
@@ -595,13 +648,13 @@ class MeshVpnService : VpnService() {
         val proc = ProcessBuilder(args).directory(aetherDir).redirectErrorStream(true).start()
         aetherProcess = proc
         aetherNodeId = node.id
-        val reader = Thread(Runnable { readAetherOutput(proc, node.id) }, "mesh-aether").apply { isDaemon = true }
+        val reader = Thread(Runnable { readAetherOutput(proc, node.id, readyState) }, "mesh-aether").apply { isDaemon = true }
         aetherReader = reader
         reader.start()
         return port
     }
 
-    private fun readAetherOutput(proc: Process, nodeId: String) {
+    private fun readAetherOutput(proc: Process, nodeId: String, readyState: AetherReadyState) {
         try {
             val reader = proc.inputStream.bufferedReader(Charsets.UTF_8)
             while (true) {
@@ -610,7 +663,8 @@ class MeshVpnService : VpnService() {
                 if (line.contains("socks5 server listening", ignoreCase = true) &&
                     aetherProcess === proc && !aetherStopping
                 ) {
-                    aetherSocksReady = true
+                    readyState.ready = true
+                    readyState.latch.countDown()
                 }
                 val exit = AETHER_EXIT_RE.find(line)
                 val exitCountry = exit?.groupValues?.get(1)?.takeIf { it != "XX" && Regex("^[A-Z]{2}$").matches(it) }
@@ -632,6 +686,7 @@ class MeshVpnService : VpnService() {
         } catch (_: Throwable) {
             // Stream ends when the process is stopped; waitFor below gives the real exit.
         }
+        if (aetherProcess === proc) readyState.latch.countDown()
         val exitCode = try {
             proc.waitFor()
         } catch (_: Throwable) {
@@ -675,22 +730,24 @@ class MeshVpnService : VpnService() {
         return if (tail.isEmpty()) base else "$base $tail"
     }
 
-    private fun waitForAetherListening(proc: Process, port: Int): Boolean {
-        val deadline = System.currentTimeMillis() + 90_000L
+    private fun waitForAetherListening(proc: Process, readyState: AetherReadyState, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (aetherStopping || shuttingDown) return false
             if (!proc.isAlive) return false
             // Aether confirms its own SOCKS listener only after the exit is
             // accepted; a TCP connect could win before that check.
-            if (aetherSocksReady) return true
+            if (readyState.ready) return true
             try {
-                Thread.sleep(50)
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) break
+                readyState.latch.await(minOf(remaining, 1000L), TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return false
             }
         }
-        return false
+        return readyState.ready && proc.isAlive
     }
 
     private fun stopAether() {
@@ -700,8 +757,10 @@ class MeshVpnService : VpnService() {
         aetherProcess = null
         aetherNodeId = null
         aetherListening = false
-        aetherSocksReady = false
+        aetherPinnedPeer = false
         aetherExpectedCountry = null
+        aetherReadyState?.latch?.countDown()
+        aetherReadyState = null
         if (proc != null) {
             try {
                 proc.destroy()

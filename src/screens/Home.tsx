@@ -1,5 +1,5 @@
 import { useEffect, useState, type CSSProperties } from "react";
-import { ArrowDown, ArrowUp, ChevronRight, Gauge, Plus, Terminal } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronRight, Gauge, Plus, ShieldCheck, Terminal } from "lucide-react";
 import type { MeshState } from "../types";
 import type { MeshActions } from "../hooks/useMesh";
 import { LogoMark } from "../components/Logo";
@@ -138,7 +138,11 @@ export function HomeScreen({
 
       <div className="orb-zone rise" style={{ "--d": 1 } as CSSProperties}>
         <div className={`status-pill ${meta.tone}`} role="status" aria-live="polite">
-          <span className="pill-dot" aria-hidden="true" />
+          {meta.tone === "tone-ok" ? (
+            <ShieldCheck className="pill-check" size={17} strokeWidth={2.6} aria-hidden="true" />
+          ) : (
+            <span className="pill-dot" aria-hidden="true" />
+          )}
           <span>{meta.label}</span>
         </div>
 
@@ -153,6 +157,23 @@ export function HomeScreen({
           <p className="orb-error" role="alert">{state.traffic.error}</p>
         ) : null}
       </div>
+
+      {isConnected ? (
+        <div className="connected-banner" style={{ "--d": 2 } as CSSProperties}>
+          <span className="connected-icon" aria-hidden="true">
+            <ShieldCheck size={24} strokeWidth={2.4} />
+          </span>
+          <span className="connected-copy">
+            <span className="connected-title">VPN is ON</span>
+            <span className="connected-sub">
+              {exitCountry
+                ? `Protected · exit ${countryName(exitCountry) ?? exitCountry}${colo ? ` · ${colo}` : ""}`
+                : "Protected · traffic is encrypted"}
+            </span>
+          </span>
+          <span className="connected-live" aria-hidden="true">LIVE</span>
+        </div>
+      ) : null}
 
       {hasNodes ? (
         <button

@@ -69,7 +69,11 @@ async function pumpRemoteToWebSocket(
   }
 }
 
-async function pumpWebSocketToRemote(ws: WebSocket, socket: Socket, firstPayload: Uint8Array): Promise<void> {
+export async function pumpWebSocketToRemote(
+  ws: WebSocket,
+  socket: Socket,
+  firstPayload: Uint8Array,
+): Promise<void> {
   const writer = socket.writable.getWriter();
   let closed = false;
 
@@ -88,43 +92,48 @@ async function pumpWebSocketToRemote(ws: WebSocket, socket: Socket, firstPayload
   };
 
   try {
-    if (firstPayload.byteLength > 0) {
-      await writer.write(firstPayload);
-    }
-
     await new Promise<void>((resolve, reject) => {
-      const onMessage = async (event: Event) => {
-        try {
-          const data = (event as MessageEvent).data;
-          if (data instanceof ArrayBuffer) {
-            if (data.byteLength === 0) return;
-            await writer.write(new Uint8Array(data));
-            return;
-          }
-          if (ArrayBuffer.isView(data)) {
-            const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-            if (view.byteLength === 0) return;
-            await writer.write(view);
-            return;
-          }
+      let settled = false;
+      let cleanup = () => {};
+
+      const settle = (done: () => void) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        done();
+      };
+
+      // Register the listener before writing the first chunk. sing-box can
+      // send the VLESS header and the payload in separate frames, and even
+      // one big TLS ClientHello can arrive split across frames. If I wait on
+      // the first write first, those frames land before the listener exists
+      // and get dropped, so big sites (Google, Cloudflare) just hang.
+      const onMessage = (event: Event) => {
+        const data = (event as MessageEvent).data;
+        let chunk: Uint8Array | null = null;
+        if (data instanceof ArrayBuffer) {
+          if (data.byteLength === 0) return;
+          chunk = new Uint8Array(data);
+        } else if (ArrayBuffer.isView(data)) {
+          const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          if (view.byteLength === 0) return;
+          chunk = view;
+        } else {
           // Text frames are not part of VLESS over WS; ignore.
-        } catch (err) {
-          cleanup();
-          reject(err);
+          return;
         }
+        writer.write(chunk).catch((err) => settle(() => reject(err)));
       };
 
       const onClose = () => {
-        cleanup();
-        resolve();
+        settle(() => resolve());
       };
 
       const onError = () => {
-        cleanup();
-        reject(new Error("websocket error"));
+        settle(() => reject(new Error("websocket error")));
       };
 
-      const cleanup = () => {
+      cleanup = () => {
         ws.removeEventListener("message", onMessage);
         ws.removeEventListener("close", onClose);
         ws.removeEventListener("error", onError);
@@ -133,6 +142,10 @@ async function pumpWebSocketToRemote(ws: WebSocket, socket: Socket, firstPayload
       ws.addEventListener("message", onMessage);
       ws.addEventListener("close", onClose);
       ws.addEventListener("error", onError);
+
+      if (firstPayload.byteLength > 0) {
+        writer.write(firstPayload).catch((err) => settle(() => reject(err)));
+      }
     });
   } finally {
     await closeWriter();

@@ -16,6 +16,13 @@ const {
   findAetherBinary,
   findPsiphonBinary,
   usesPsiphon,
+  lastConnPath,
+  peerStatePath,
+  isPeerAddress,
+  parseLastPeer,
+  readLastPeer,
+  readPinnedPeer,
+  rememberPinnedPeer,
   parseColo,
   parseAetherExit,
   aetherLogTail,
@@ -26,6 +33,9 @@ const {
 
 const READY_TIMEOUT_MS = 8000;
 const WARP_READY_TIMEOUT_MS = 90000;
+// Warm connects reuse the saved gateway. Give it a short leash so a dead
+// peer falls back to a fresh scan instead of hanging.
+const PEER_READY_TIMEOUT_MS = 12000;
 const POLL_INTERVAL_MS = 1000;
 const STOP_TIMEOUT_MS = 3000;
 const USER_AGENT = "MeshVPN/0.1.0";
@@ -178,6 +188,14 @@ function buildConfig(node, settings = {}, options = {}) {
   // hijack-dns hands port 53 to the DoH resolver above, which rides the proxy.
   routeRules.push({ action: "hijack-dns", port: 53 });
   routeRules.push({ ip_is_private: true, outbound: "direct" });
+  if (!warp) {
+    // The Worker relay is TCP-only, so QUIC/UDP over VLESS just hangs or
+    // gets closed. Reject it so apps fall back to TCP right away.
+    routeRules.push({ network: "udp", action: "reject" });
+  }
+  // The TUN is IPv4-only. Reject IPv6 literals instead of leaking or
+  // blackholing them, and keep DNS to A records only.
+  routeRules.push({ ip_version: 6, action: "reject" });
 
   return {
     log: { level: process.env.MESH_SINGBOX_LOG || "warn", timestamp: true },
@@ -194,6 +212,7 @@ function buildConfig(node, settings = {}, options = {}) {
         { type: "local", tag: "local", detour: "direct" },
       ],
       final: "remote",
+      strategy: "ipv4_only",
     },
     inbounds,
     outbounds: [outbound, { type: "direct", tag: "direct" }],
@@ -254,6 +273,7 @@ class Engine {
     this.warp = false;
     this.exitCountry = null;
     this.aetherListening = false;
+    this.usedPeer = false;
     this.colo = null;
     this.country = null;
     this.aetherPort = null;
@@ -276,6 +296,7 @@ class Engine {
   }
 
   async start(options) {
+    this.usedPeer = false;
     const { node, settings } = options;
     const proxyOnly = options.proxyOnly ?? proxyOnlyMode();
     const warp = node.kind === "warp";
@@ -285,6 +306,13 @@ class Engine {
     const binary = findBinary();
     const aetherBinary = warp ? findAetherBinary() : null;
     const psiphonBin = warp && usesPsiphon(exitCountry) ? findPsiphonBinary(aetherBinary) : null;
+    // Pin the saved gateway for IR and NAT64 exits only, and only when it was
+    // saved for the same country. Helper countries spend most of their time
+    // in Psiphon, and a dead pin would stall them.
+    const peer =
+      warp && options.usePeer !== false && !usesPsiphon(exitCountry)
+        ? readPinnedPeer(this.dataDir, exitCountry)
+        : null;
     const aetherPort = warp ? await pickFreePort() : null;
     const probePort = proxyOnly ? null : await pickFreePort();
     const config = buildConfig(node, settings, { proxyOnly, aetherPort, probePort });
@@ -325,16 +353,23 @@ class Engine {
       const masqueConfig = masqueConfigPath(this.dataDir);
       const aether = spawn(
         aetherBinary,
-        buildAetherArgs({ port: aetherPort, configPath: masqueConfig, country: exitCountry, psiphonBin }),
+        buildAetherArgs({ port: aetherPort, configPath: masqueConfig, country: exitCountry, psiphonBin, peer }),
         { cwd: aetherDir, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
       );
       this.aetherChild = aether;
+      // usedPeer stays false until the pinned process actually spawned, so an
+      // early config/port failure doesn't trigger a pointless fresh scan.
+      this.usedPeer = peer !== null;
       aether.on("error", (err) => {
         aetherSpawnError = err;
-        this.captureAetherOutput(`aether failed to launch: ${err.message}\n`);
+        if (this.aetherChild === aether) this.captureAetherOutput(`aether failed to launch: ${err.message}\n`);
       });
-      aether.stdout?.on("data", (chunk) => this.captureAetherOutput(chunk.toString("utf8")));
-      aether.stderr?.on("data", (chunk) => this.captureAetherOutput(chunk.toString("utf8")));
+      aether.stdout?.on("data", (chunk) => {
+        if (this.aetherChild === aether) this.captureAetherOutput(chunk.toString("utf8"));
+      });
+      aether.stderr?.on("data", (chunk) => {
+        if (this.aetherChild === aether) this.captureAetherOutput(chunk.toString("utf8"));
+      });
       aetherExitPromise = new Promise((resolve) => {
         aether.once("exit", (code, signal) => resolve({ code, signal }));
       });
@@ -353,8 +388,12 @@ class Engine {
       spawnError = err;
       this.captureOutput(`core failed to launch: ${err.message}\n`);
     });
-    child.stdout?.on("data", (chunk) => this.captureOutput(chunk.toString("utf8")));
-    child.stderr?.on("data", (chunk) => this.captureOutput(chunk.toString("utf8")));
+    child.stdout?.on("data", (chunk) => {
+      if (this.child === child) this.captureOutput(chunk.toString("utf8"));
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (this.child === child) this.captureOutput(chunk.toString("utf8"));
+    });
 
     const exitPromise = new Promise((resolve) => {
       child.once("exit", (code, signal) => resolve({ code, signal }));
@@ -365,7 +404,7 @@ class Engine {
 
     const apiUrl = (endpoint) => `http://127.0.0.1:${config.experimental.clash_api.external_controller.split(":")[1]}${endpoint}`;
     const headers = { Authorization: `Bearer ${config.experimental.clash_api.secret}`, "User-Agent": USER_AGENT };
-    const deadline = Date.now() + (warp ? WARP_READY_TIMEOUT_MS : READY_TIMEOUT_MS);
+    const deadline = Date.now() + (warp ? (peer ? PEER_READY_TIMEOUT_MS : WARP_READY_TIMEOUT_MS) : READY_TIMEOUT_MS);
     let coreReady = false;
     let socksReady = !warp;
 
@@ -387,13 +426,17 @@ class Engine {
       // instead, which only fires once the exit is ready.
       if (warp && !socksReady) socksReady = this.aetherListening;
       if (coreReady && socksReady) break;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
 
     if (!coreReady || !socksReady) {
       // Read the tail before stop() clears it, so the error says why startup failed.
       const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 350);
       await this.stop();
+      // Only a pinned Aether failure should trigger the fresh-scan retry.
+      const aetherFailed =
+        warp && !exited && !spawnError && (aetherExited || aetherSpawnError || (coreReady && !socksReady));
+      if (!aetherFailed) this.usedPeer = false;
       if (aetherExited || aetherSpawnError) {
         const code = aetherExitInfo
           ? (aetherExitInfo.code === null ? aetherExitInfo.signal : `exit ${aetherExitInfo.code}`)
@@ -412,6 +455,9 @@ class Engine {
     }
 
     this.ready = true;
+    // Save the working gateway with its country so the next warm connect can
+    // pin it, and a different country never reuses it.
+    if (warp && !usesPsiphon(exitCountry)) rememberPinnedPeer(this.dataDir, exitCountry);
     const probeInbound = config.inbounds.find((inbound) => inbound.tag === "mixed-in");
     this.probePort = probeInbound?.listen_port ?? null;
     this.meta = {
@@ -586,6 +632,7 @@ module.exports = {
   tcpReady,
   READY_TIMEOUT_MS,
   WARP_READY_TIMEOUT_MS,
+  PEER_READY_TIMEOUT_MS,
   POLL_INTERVAL_MS,
   findAetherBinary,
   buildAetherArgs,
@@ -593,5 +640,12 @@ module.exports = {
   parseAetherExit,
   aetherDataDir,
   masqueConfigPath,
+  lastConnPath,
+  peerStatePath,
+  isPeerAddress,
+  parseLastPeer,
+  readLastPeer,
+  readPinnedPeer,
+  rememberPinnedPeer,
   aetherLogTail,
 };

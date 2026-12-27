@@ -17,7 +17,7 @@ export function TabBar({
   showLiveDot: boolean;
 }) {
   return (
-    <nav className="tabbar" aria-label="Main">
+    <nav className={`tabbar${showLiveDot ? " is-live" : ""}`} aria-label="Main">
       {TABS.map(({ id, label, Icon }) => {
         const active = tab === id;
         return (
@@ -32,7 +32,7 @@ export function TabBar({
             <span className="tab-pill" aria-hidden="true" />
             <Icon size={20} strokeWidth={active ? 2.3 : 2} aria-hidden="true" />
             <span>{label}</span>
-            {id === "home" && showLiveDot ? <span className="tab-dot" aria-hidden="true" /> : null}
+            {id === "home" && showLiveDot ? <span className="tab-live">ON</span> : null}
           </button>
         );
       })}

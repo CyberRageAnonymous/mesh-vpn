@@ -2,6 +2,7 @@ package com.cyberrage.meshvpn
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 // User-facing failure: the message is safe to show as-is.
 class MeshException(message: String) : Exception(message)
@@ -63,6 +64,81 @@ fun isWarpCountry(value: String?): Boolean = value != null && value in WARP_COUN
 fun usesPsiphon(country: String): Boolean = country in PSIPHON_WARP_COUNTRIES
 
 fun usesPlainMasque(country: String): Boolean = country in PLAIN_WARP_COUNTRIES
+
+// Warm WARP connects reuse the last working gateway from Aether's lastconn
+// file instead of paying for the cached-gateway probe. Non-Psiphon exits only.
+const val AETHER_LASTCONN_FILE = "warp-masque-lastconn.toml"
+const val AETHER_PEER_STATE_FILE = "mesh-peer.json"
+const val PINNED_PEER_STARTUP_SECS = 8
+
+private val PEER_ADDRESS_RE = Regex("""(?:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})|\[[0-9a-fA-F:]+\]):(\d{1,5})""")
+
+fun isAetherPeerAddress(value: String): Boolean {
+    if (value.length > 64) return false
+    val match = PEER_ADDRESS_RE.matchEntire(value) ?: return false
+    val port = match.groupValues[5].toIntOrNull() ?: return false
+    if (port !in 1..65535) return false
+    if (match.groupValues[1].isNotEmpty()) {
+        for (i in 1..4) {
+            val octet = match.groupValues[i].toIntOrNull() ?: return false
+            if (octet !in 0..255) return false
+        }
+    }
+    return true
+}
+
+fun parseAetherPeer(toml: String): String? {
+    for (line in toml.lineSequence()) {
+        val trimmed = line.trim()
+        val eq = trimmed.indexOf('=')
+        if (eq <= 0 || trimmed.substring(0, eq).trim() != "peer") continue
+        val raw = trimmed.substring(eq + 1).trim()
+        if (raw.length < 2 || !raw.startsWith("\"") || !raw.endsWith("\"")) continue
+        val peer = raw.substring(1, raw.length - 1)
+        if (isAetherPeerAddress(peer)) return peer
+    }
+    return null
+}
+
+fun readAetherLastPeer(aetherDir: File): String? {
+    return try {
+        val file = File(aetherDir, AETHER_LASTCONN_FILE)
+        if (!file.isFile || file.length() > 4096) return null
+        parseAetherPeer(file.readText())
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+// Aether's lastconn file has no country in it, so I keep a small sidecar with
+// the peer and exit country. A gateway saved for NL must not be pinned after
+// I pick IR.
+fun readAetherPinnedPeer(aetherDir: File, country: String): String? {
+    if (country.isEmpty()) return null
+    val peer = readAetherLastPeer(aetherDir) ?: return null
+    return try {
+        val file = File(aetherDir, AETHER_PEER_STATE_FILE)
+        if (!file.isFile || file.length() > 4096) return null
+        val saved = JSONObject(file.readText())
+        if (saved.optString("peer") == peer && saved.optString("country") == country) peer else null
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+fun rememberAetherPinnedPeer(aetherDir: File, country: String): String? {
+    if (country.isEmpty()) return null
+    val peer = readAetherLastPeer(aetherDir) ?: return null
+    return try {
+        aetherDir.mkdirs()
+        File(aetherDir, AETHER_PEER_STATE_FILE).writeText(
+            JSONObject().put("peer", peer).put("country", country).toString(),
+        )
+        peer
+    } catch (_: Throwable) {
+        null
+    }
+}
 
 fun builtinWarpNode(): MeshNode = MeshNode(
     id = WARP_NODE_ID,

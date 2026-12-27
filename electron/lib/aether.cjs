@@ -9,6 +9,10 @@ const { tail } = require("./redact.cjs");
 
 const AETHER_COLO_RE = /\bvia\s+([A-Z]{3})\b/;
 const AETHER_EXIT_RE = /\b(?:gool|masque) exit:\s*[^,\s]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b/;
+const LASTCONN_FILE = "warp-masque-lastconn.toml";
+const PEER_STATE_FILE = "mesh-peer.json";
+const PEER_STARTUP_SECS = 8;
+const MAX_PEER_FILE_BYTES = 4096;
 const MISSING_ERROR = "Aether WARP engine is missing. Reinstall Mesh VPN or add a relay.";
 const PSIPHON_MISSING_ERROR = "Aether Psiphon helper is missing. Reinstall Mesh VPN or use NL, GB, FI, US or IR.";
 const NAT64_COUNTRIES = Object.freeze(["NL", "GB", "FI", "US"]);
@@ -80,7 +84,81 @@ function masqueConfigPath(dataDir) {
   return path.join(aetherDataDir(dataDir), "warp-masque.toml");
 }
 
-function buildAetherArgs({ port, configPath, country, psiphonBin } = {}) {
+function lastConnPath(dataDir) {
+  return path.join(aetherDataDir(dataDir), LASTCONN_FILE);
+}
+
+function peerStatePath(dataDir) {
+  return path.join(aetherDataDir(dataDir), PEER_STATE_FILE);
+}
+
+function readSmallFile(file) {
+  try {
+    if (fs.statSync(file).size > MAX_PEER_FILE_BYTES) return null;
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+// Aether saves the last working MASQUE gateway as `peer = "ip:port"` in
+// warp-masque-lastconn.toml. Passing it back skips the slow cached-gateway
+// probe on warm connects.
+function isPeerAddress(value) {
+  if (typeof value !== "string" || value.length > 64) return false;
+  const match = /^(?:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})|\[[0-9a-fA-F:]+\]):(\d{1,5})$/.exec(value);
+  if (!match) return false;
+  const port = Number(match[5]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  if (match[1] !== undefined) {
+    for (let i = 1; i <= 4; i += 1) {
+      const octet = Number(match[i]);
+      if (!Number.isInteger(octet) || octet < 0 || octet > 255) return false;
+    }
+  }
+  return true;
+}
+
+function parseLastPeer(text) {
+  const match = /^\s*peer\s*=\s*"([^"]+)"\s*$/m.exec(String(text ?? ""));
+  return match && isPeerAddress(match[1]) ? match[1] : null;
+}
+
+function readLastPeer(dataDir) {
+  const text = readSmallFile(lastConnPath(dataDir));
+  return text ? parseLastPeer(text) : null;
+}
+
+// Aether's lastconn file has no country in it, so I keep a small sidecar with
+// the peer and exit country. That way a gateway saved for NL isn't pinned
+// after I pick IR.
+function readPinnedPeer(dataDir, country) {
+  if (!country) return null;
+  const peer = readLastPeer(dataDir);
+  if (!peer) return null;
+  const text = readSmallFile(peerStatePath(dataDir));
+  if (!text) return null;
+  try {
+    const saved = JSON.parse(text);
+    return saved?.peer === peer && saved?.country === country ? peer : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberPinnedPeer(dataDir, country) {
+  const peer = readLastPeer(dataDir);
+  if (!peer || !country) return null;
+  try {
+    fs.mkdirSync(aetherDataDir(dataDir), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(peerStatePath(dataDir), JSON.stringify({ peer, country }), { mode: 0o600 });
+    return peer;
+  } catch {
+    return null;
+  }
+}
+
+function buildAetherArgs({ port, configPath, country, psiphonBin, peer } = {}) {
   const socksPort = Number(port);
   if (!Number.isInteger(socksPort) || socksPort < 1 || socksPort > 65535) {
     throw new Error("Aether needs a valid loopback SOCKS port.");
@@ -104,6 +182,10 @@ function buildAetherArgs({ port, configPath, country, psiphonBin } = {}) {
     args.push("--handshake-via", exitCountry, "--psiphon-bin", String(psiphonBin));
   } else if (!usesPlainMasque(exitCountry)) {
     args.push("--nat64", exitCountry);
+  }
+  if (peer !== undefined && peer !== null) {
+    if (!isPeerAddress(peer)) throw new Error("Aether peer must be an ip:port address.");
+    args.push("--peer", peer, "--startup-secs", String(PEER_STARTUP_SECS));
   }
   args.push(
     "--bind",
@@ -145,6 +227,9 @@ function aetherLogTail(text, max = 350) {
 module.exports = {
   AETHER_COLO_RE,
   AETHER_EXIT_RE,
+  LASTCONN_FILE,
+  PEER_STATE_FILE,
+  PEER_STARTUP_SECS,
   MISSING_ERROR,
   PSIPHON_MISSING_ERROR,
   NAT64_COUNTRIES,
@@ -161,6 +246,13 @@ module.exports = {
   findAetherBinary,
   aetherDataDir,
   masqueConfigPath,
+  lastConnPath,
+  peerStatePath,
+  isPeerAddress,
+  parseLastPeer,
+  readLastPeer,
+  readPinnedPeer,
+  rememberPinnedPeer,
   buildAetherArgs,
   parseColo,
   parseAetherExit,

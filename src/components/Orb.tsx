@@ -49,6 +49,7 @@ export function ConnectOrb({
         ) : (
           <Power className="orb-icon" size={58} strokeWidth={1.7} aria-hidden="true" />
         )}
+        {isLive ? <span className="orb-state">ON</span> : null}
       </button>
     </div>
   );

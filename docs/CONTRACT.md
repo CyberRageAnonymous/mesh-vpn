@@ -10,7 +10,14 @@ something, update all four.
 - Version: `0.1.0` (versionCode 1).
 - UI language: **English only**. Dark is the default color theme; Light and System also work.
   **Lite** is the default visual style (flat surfaces, no blur/glow/motion, cheap on weak
-  phones); **Liquid Glass** is opt-in via `settings.style`.
+  phones); **Liquid Glass** is opt-in via `settings.style` and uses soft gradients, borders
+  and light shadows without backdrop blur or looping background motion.
+- Status labels: `Unprotected` (idle), `Connecting…`, `Connected` (green pill with shield
+  check, plus a "VPN is ON" banner on Home showing exit country/colo when known),
+  `Disconnecting…`, `Connection issue`. The orb shows `ON` and the Home tab gets an `ON`
+  badge while connected.
+- Flags come from the offline `flag-icons` sprite, except `IR`, which uses the bundled
+  Lion and Sun image `src/assets/flags/ir.jpg`. The Settings X row uses the X logo.
 - Comments and docs stay short and first person.
 
 ## Host bridge protocol (UI ⇄ Electron / Android)
@@ -228,11 +235,30 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   Aether's `warp-masque-lastconn.toml`, `warp-masque-gool.toml` (the gool WireGuard
   identity), and the helper's state under `aether/` between runs so later connects load
   the saved identities and cached gateway instead of registering/scanning again; the
-  first connect registers the gool identity once. Start Aether and the local core together
-  to overlap boot time. Readiness waits for Aether's `socks5 server listening` log line
-  (not a TCP connect, because Aether binds the port before the tunnel is ready) plus the
-  core Clash API/process (up to 90s, since a helper handshake can take 30-45s). On stop
-  kill Aether and keep the identity files and helper state.
+  first connect registers the gool identity once.
+- Warm WARP connects skip the cached-gateway probe for IR and the NAT64 exits (never the
+  Psiphon helper exits): read `peer = "<ip>:<port>"` from `warp-masque-lastconn.toml`
+  (accept only a valid IPv4 or bracketed IPv6 address with port 1-65535; ignore missing,
+  oversized or malformed files) and pin it only when the `aether/mesh-peer.json` sidecar
+  holds the same peer for the same exit country. After Aether is ready for a non-Psiphon
+  exit, rewrite that sidecar from the current lastconn file; never hardcode a gateway.
+  Pass `--peer <ip:port> --startup-secs 8` before `--bind`. A pinned attempt has a 12s
+  readiness limit on both hosts. Only an Aether-side failure (pinned process exits or
+  times out) drops `--peer` and retries once with a fresh scan and the full 90s limit;
+  core-side failures like missing admin rights are not retried. Desktop restarts the
+  engine with `usePeer: false` (new ports and config, logs `Saved WARP gateway did not
+  answer, scanning fresh.`, keeps both errors in the final message if the retry fails);
+  Android stops Aether and respawns without `--peer` on the same loopback port the
+  already-written Xray config points at. `--exit-loc` stays unchanged, and the trace
+  country check still runs after readiness.
+- Start Aether and the local core together to overlap boot time. Readiness waits for
+  Aether's `socks5 server listening` log line (not a TCP connect, because Aether binds the
+  port before the tunnel is ready) plus the core Clash API/process: desktop polls every
+  20ms, Android waits on a per-spawn latch that the Aether log reader signals (12s for a
+  pinned peer, otherwise up to 90s since a helper handshake can take 30-45s). Android's
+  controller start wait is 120s so the pinned-then-fresh fallback fits. Desktop
+  auto-connect starts 50ms after `did-finish-load`. On stop kill Aether and keep the
+  identity files and helper state.
 - If Aether exits or its listener disappears while live, treat it as an engine drop and
   follow the failover rules below. Parse Aether's exit-location log line
   (`gool exit: <ip>, <CC> via <COLO>` or `masque exit: <ip>, <CC> via <COLO>`) and set `traffic.colo` and `traffic.country` while
@@ -327,7 +353,11 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     `direct`, so Aether and its bundled helper never loop back into the TUN. Route
     rules include `{ action: "hijack-dns", port: 53 }` before the `ip_is_private`
     direct rule, so router/LAN DNS is answered by the remote DoH server through the
-    proxy instead of leaking or breaking sites that depend on proxied DNS.
+    proxy instead of leaking or breaking sites that depend on proxied DNS. DNS uses
+    `strategy: "ipv4_only"`. After the DNS and private-IP rules, relays add
+    `{ network: "udp", action: "reject" }` because the Worker is TCP-only (so QUIC fails
+    fast and apps fall back to TCP), and every mode adds `{ ip_version: 6, action: "reject" }`
+    because the TUN is IPv4-only; IPv6 literals must not leak or blackhole.
   - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`. WARP
     runs `libaether.so` from `applicationInfo.nativeLibraryDir` with the same flags plus
     `--native-lib-dir <nativeLibraryDir>` (`--masque` for IR, otherwise `--gool`, then
@@ -336,14 +366,17 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     <nativeLibraryDir>`, `--bind 127.0.0.1:<aetherPort> --masque-config
     <filesDir>/aether/warp-masque.toml --log-level info`) and points the Xray `proxy`
     outbound at its loopback SOCKS5 port. hev starts before Aether finishes connecting
-    so both overlap. The Psiphon helper is packaged beside it as
-    `libpsiphon.so` and `liblyrebird.so`. Config, identities and helper state live in
-    `<filesDir>/aether/`. Xray DNS uses
+    so both overlap. Readiness uses a per-spawn latch signaled by the Aether log reader
+    (12s when `--peer` is pinned, 90s otherwise); a pinned timeout stops Aether and
+    respawns without `--peer` on the same loopback port. The Psiphon helper is packaged
+    beside it as `libpsiphon.so` and `liblyrebird.so`. Config, identities and helper state
+    live in `<filesDir>/aether/`. Xray DNS uses
     `queryStrategy: "UseIPv4"` with IP-literal DoH URLs (`https://1.1.1.1/dns-query` /
     `https://8.8.8.8/dns-query`), and Xray's loopback SOCKS inbound is the probe target.
     WARP lets remaining UDP (QUIC, calls) reach the `proxy` outbound because Aether
-    supports UDP, while the Xray DNS port 53 rule still sends DNS to `dns-out` and IPv6
-    stays blocked; VLESS relays keep the UDP block because the Worker is TCP-only.
+    supports UDP, while the Xray DNS port 53 rule still sends DNS to `dns-out`; VLESS
+    relays keep the UDP block because the Worker is TCP-only. Global IPv6 literals
+    (`::/0`) are blocked for every node, not just WARP.
   - `engine.note` is `"Aether WARP (free WARP)"` while connected through WARP (plus
     `" · local proxy"` on desktop proxy-only), otherwise null or the existing proxy note.
 - Never log UUIDs, full subscription URLs, or tokens. Diagnostics redact them. Also
@@ -358,7 +391,13 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 - `GET /ws` with WebSocket upgrade → VLESS + WS + TLS proxy. First binary message is the
   VLESS request header. VLESS UUIDs allowed from secret `UUIDS` (comma separated) or `UUID`.
   TCP only; unsupported commands close the socket. The first validation failure
-  closes with code 1008. Unknown UUIDs never open a remote socket.
+  closes with code 1008. Unknown UUIDs never open a remote socket. The WebSocket message
+  listener is attached before the first payload write and frames are forwarded in order,
+  so payload frames arriving while that first write is pending are never dropped; a Worker
+  unit test covers split frames. Cloudflare Workers itself blocks outbound TCP sockets to
+  Cloudflare IP ranges, so Cloudflare-proxied destinations cannot be reached through the
+  relay and fail closed; that is a platform limit, not something the Worker can route
+  around.
 - Non-upgrade request to `/ws` or any other path → the landing page or 404, never a proxy.
 
 Secrets / vars (wrangler): `UUID` or `UUIDS`, `SUB_TOKEN`, `WS_PATH` (default `/mesh`).

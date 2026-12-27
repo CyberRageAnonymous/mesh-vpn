@@ -5,7 +5,7 @@ export type PillTone = "tone-ok" | "tone-warn" | "tone-error" | "tone-idle";
 export function connectionMeta(status: ConnectionStatus): { label: string; tone: PillTone; helper: string } {
   switch (status) {
     case "connected":
-      return { label: "Protected", tone: "tone-ok", helper: "Tap to disconnect" };
+      return { label: "Connected", tone: "tone-ok", helper: "Tap to disconnect" };
     case "connecting":
       return { label: "Connecting…", tone: "tone-warn", helper: "Tap to disconnect" };
     case "disconnecting":

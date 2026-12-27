@@ -1,8 +1,9 @@
 import { Globe2 } from "lucide-react";
 import { isCountryCode } from "../countries";
+import irFlag from "../assets/flags/ir.jpg";
 
 // Offline flag badge. Sprite from flag-icons (MIT), never hits the network;
-// unknown codes fall back to a globe icon.
+// IR uses my own lion-and-sun flag image; unknown codes fall back to a globe.
 export function Flag({
   code,
   size = 20,
@@ -20,7 +21,9 @@ export function Flag({
       style={{ width, height: size }}
       aria-hidden="true"
     >
-      {cc ? (
+      {cc === "IR" ? (
+        <img className="flag-img" src={irFlag} alt="" draggable={false} />
+      ) : cc ? (
         <span className={`fi fi-${cc.toLowerCase()}`} />
       ) : (
         <Globe2 size={Math.round(size * 0.62)} strokeWidth={2} />

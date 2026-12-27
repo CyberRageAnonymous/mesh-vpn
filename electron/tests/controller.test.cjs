@@ -15,6 +15,9 @@ class FakeEngine {
     this.startCalls = [];
     this.stopCalls = 0;
     this.nextError = null;
+    this.usedPeer = false;
+    this.peerFailuresLeft = 0;
+    this.freshError = null;
     this.probePort = null;
     this.colo = null;
     this.country = null;
@@ -23,6 +26,17 @@ class FakeEngine {
   async start(options) {
     this.startCalls.push(options);
     this.running = false;
+    if (this.peerFailuresLeft > 0 && options.usePeer !== false) {
+      this.peerFailuresLeft -= 1;
+      this.usedPeer = true;
+      throw new Error("Aether WARP did not start in time.");
+    }
+    this.usedPeer = false;
+    if (options.usePeer === false && this.freshError) {
+      const err = this.freshError;
+      this.freshError = null;
+      throw err;
+    }
     if (this.nextError) {
       const err = this.nextError;
       this.nextError = null;
@@ -178,6 +192,41 @@ test("proxy-only WARP note mentions the local proxy", async (t) => {
   assert.equal(state.engine.note, "Aether WARP (free WARP) · local proxy");
   state = await controller.disconnect();
   assert.equal(state.engine.note, "Local proxy mode (MESH_PROXY_ONLY)");
+});
+
+test("a dead saved WARP gateway retries once without the peer pin", async (t) => {
+  const { controller, engine } = setup(t);
+  engine.peerFailuresLeft = 1;
+  const state = await controller.connect();
+  assert.equal(state.status, "connected");
+  assert.equal(state.activeNodeId, "aether-warp");
+  assert.equal(engine.startCalls.length, 2);
+  assert.equal(engine.startCalls[0].node.kind, "warp");
+  assert.equal(engine.startCalls[1].usePeer, false);
+  assert.ok(state.logs.some((l) => /scanning fresh/.test(l.message)));
+  assert.ok(state.logs.some((l) => /did not start in time/.test(l.message)));
+});
+
+test("a failed fresh scan is not retried a second time", async (t) => {
+  const { controller, engine } = setup(t);
+  engine.peerFailuresLeft = 2;
+  engine.freshError = new Error("Could not reach the WARP network.");
+  const state = await controller.connect();
+  assert.equal(state.status, "error");
+  assert.equal(engine.startCalls.length, 2);
+  assert.equal(engine.startCalls[1].usePeer, false);
+  assert.equal(state.logs.filter((l) => /scanning fresh/.test(l.message)).length, 1);
+  assert.match(state.traffic.error, /did not start in time/);
+  assert.match(state.traffic.error, /Fresh scan: Could not reach the WARP network/);
+});
+
+test("a normal start failure does not trigger a fresh scan", async (t) => {
+  const { controller, engine } = setup(t);
+  engine.nextError = new Error("Tunnel needs admin rights.");
+  const state = await controller.connect();
+  assert.equal(state.status, "error");
+  assert.equal(engine.startCalls.length, 1);
+  assert.equal(state.logs.some((l) => /scanning fresh/.test(l.message)), false);
 });
 
 test("smart route tests relays and connects to the fastest online one", async (t) => {

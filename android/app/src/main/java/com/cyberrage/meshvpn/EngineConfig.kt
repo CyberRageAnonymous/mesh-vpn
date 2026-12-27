@@ -167,16 +167,15 @@ fun buildXrayConfig(
             .put("ip", privateIps)
             .put("outboundTag", "direct"),
     )
-    // WARP is IPv4-only on purpose (-4). Global IPv6 literals would just hang
-    // or fail inside Aether, so I reject them right away and let apps retry IPv4.
-    if (node.kind == "warp") {
-        rules.put(
-            JSONObject()
-                .put("type", "field")
-                .put("ip", JSONArray().put("::/0"))
-                .put("outboundTag", "block"),
-        )
-    }
+    // The tunnel is IPv4-only (Aether runs -4 and relay DNS asks for A only).
+    // Global IPv6 literals would just hang or leak, so reject them right away
+    // and let apps retry IPv4.
+    rules.put(
+        JSONObject()
+            .put("type", "field")
+            .put("ip", JSONArray().put("::/0"))
+            .put("outboundTag", "block"),
+    )
     // The relay carries TCP only, so remaining UDP fails fast instead of
     // hanging. Aether handles UDP (QUIC, calls), so WARP sends it to proxy.
     if (node.kind != "warp") {
