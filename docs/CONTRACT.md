@@ -153,9 +153,9 @@ default to `address`; missing path defaults to `/mesh`; port defaults to `443`.
 
 Settings validation on both hosts: `theme` is `system | dark | light` (default `system`),
 `style` is `lite | glass` (default `lite`), `dns` is `cloudflare | google`, and
-`warpCountry` is one of `NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID`
+`warpCountry` is one of `NL, GB, FI, US, IR, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID`
 (default `NL`). Bad `warpCountry` errors with exactly
-`WARP exit country must be one of NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID.`. Old saved state without `style` loads as
+`WARP exit country must be one of NL, GB, FI, US, IR, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID.`. Old saved state without `style` loads as
 `lite`; missing or invalid `warpCountry` loads as `NL` without touching saved relays.
 `updateSettings` rejects bad values with a clear English error. Changing `warpCountry`
 logs `Aether WARP exit country set to <CC>.`. If WARP is live, the host reconnects it to
@@ -196,21 +196,24 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   helper (`psiphon-tunnel-core[.exe]`, `lyrebird[.exe]`) and `LICENSES/` for desktop, and
   `android/app/src/main/jniLibs/<abi>/libaether.so`, `libpsiphon.so`, `liblyrebird.so`
   plus licenses under `assets/aether/LICENSES/` for Android. It is free, needs no
-  account or config, and uses the MASQUE carrier (gool: WireGuard inside MASQUE) to reach
-  Cloudflare WARP. Plain MASQUE/WARP from Iran exits in Iran because WARP tags the session
-  with the country of the address that opened it, so gool reaches a foreign exit in one of
-  two ways. NL, GB, FI and US dial their WireGuard hop through a matching public NAT64
-  (`--nat64 <CC>`). The other 22 (DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE,
-  LT, RS, CA, AU, SG, JP, IN and ID) use the bundled Psiphon helper for the HTTP/3
-  handshake from that country (`--handshake-via <CC>`), then carry traffic direct. All 26
-  were tested from Iran and exited in the picked country.
+  account or config, and uses the MASQUE carrier to reach Cloudflare WARP. Plain
+  MASQUE/WARP from Iran exits in Iran because WARP tags the session with the country of
+  the address that opened it, so IR is offered with plain MASQUE (same as the first
+  build) and actually exits in Iran. Foreign exits use gool (WireGuard inside MASQUE) in
+  one of two ways: NL, GB, FI and US dial their WireGuard hop through a matching public
+  NAT64 (`--nat64 <CC>`), and the other 22 (DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK,
+  NO, RO, IE, LT, RS, CA, AU, SG, JP, IN and ID) use the bundled Psiphon helper for the
+  HTTP/3 handshake from that country (`--handshake-via <CC>`), then carry traffic direct.
+  All 27 were tested from Iran and exited in the picked country.
 - Hosts run Aether as a local SOCKS5-only upstream, then route the existing tunnel core
   through it: desktop sing-box outbound `socks` -> `127.0.0.1:<aetherPort>`, Android
   Xray-core outbound `socks` -> the same loopback port behind hev-socks5-tunnel. Keep
   DNS interception, kill switch, stats and traffic accounting in the local core.
-- Aether invocation (non-interactive): `--gool --turbo -4 --quick-reconnect --exit-loc <CC>`
-  then either `--nat64 <CC>` (NL/GB/FI/US) or `--handshake-via <CC> --psiphon-bin <path>`
-  (all other countries), then `--bind 127.0.0.1:<aetherPort> --masque-config
+- Aether invocation (non-interactive): IR runs `--masque --turbo -4 --quick-reconnect
+  --exit-loc IR` with no `--nat64` and no `--handshake-via`. Every other country runs
+  `--gool --turbo -4 --quick-reconnect --exit-loc <CC>` then either `--nat64 <CC>`
+  (NL/GB/FI/US) or `--handshake-via <CC> --psiphon-bin <path>` (the helper countries).
+  All modes finish with `--bind 127.0.0.1:<aetherPort> --masque-config
   <dataDir>/aether/warp-masque.toml --log-level info`, where `<CC>` is the selected
   `settings.warpCountry`. On Android it also passes `--native-lib-dir
   <applicationInfo.nativeLibraryDir>` and no `--psiphon-bin`; Aether finds `libpsiphon.so`
@@ -218,7 +221,7 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   `aether` in `pt/`, packaged `resources/bin/pt/`, or the repo `resources/bin/pt/`.
   `--exit-loc <CC>` refuses any tunnel whose exit country is not `<CC>` (checked before
   SOCKS opens and every 60s), so a wrong exit means no SOCKS listener rather than a
-  mismatched or IR leak. In NAT64 mode `--nat64 <CC>` picks the matching inside-Iran
+  mismatched exit. In NAT64 mode `--nat64 <CC>` picks the matching inside-Iran
   NAT64 and skips Aether's slow auto-probing; in helper mode `--handshake-via <CC>` uses
   the helper for the handshake in the same country and no `--nat64` is passed.
   `--quick-reconnect` still reuses the cached MASQUE gateway. Keep `warp-masque.toml`,
@@ -232,7 +235,7 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   kill Aether and keep the identity files and helper state.
 - If Aether exits or its listener disappears while live, treat it as an engine drop and
   follow the failover rules below. Parse Aether's exit-location log line
-  (`gool exit: <ip>, <CC> via <COLO>`) and set `traffic.colo` and `traffic.country` while
+  (`gool exit: <ip>, <CC> via <COLO>` or `masque exit: <ip>, <CC> via <COLO>`) and set `traffic.colo` and `traffic.country` while
   WARP is live when available, ignoring exit lines whose country is not the selected
   `warpCountry`. Keep `parseColo` working for the `via <COLO>` form.
 - WARP has no HTTP health entry, but it still gets a real ping. Right after the engine
@@ -249,16 +252,16 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   Three failed ticks in a row count as a drop: stop the engine, log `Aether WARP stopped
   passing traffic.`, reset the live traffic fields and follow the failover rules.
 - A missing Aether binary is a normal connect error, never a crash. A missing Psiphon
-  helper on a non-NAT64 country is also a normal connect error
-  (`Aether Psiphon helper is missing. Reinstall Mesh VPN or use NL, GB, FI or US.`); the
-  four NAT64 exits still work without it.
+  helper on one of the 22 helper countries is also a normal connect error
+  (`Aether Psiphon helper is missing. Reinstall Mesh VPN or use NL, GB, FI, US or IR.`);
+  the four NAT64 exits and IR still work without it.
 
 ## Connectivity verification (both hosts)
 
 - An engine reporting ready is not enough to call the tunnel connected. The host sends
   the Cloudflare trace request (`https://www.cloudflare.com/cdn-cgi/trace`, 6s timeout)
   through the local tunnel inbound right after the engine starts, up to 3 attempts
-  (~700ms apart).
+  (~400ms apart).
 - Only after a probe succeeds may the host set status `connected`, `engine.ready = true`
   and start the monitor. That probe sets `traffic.pingMs`, `traffic.country` and
   `traffic.colo` from the trace result (plus any Aether exit log values already seen).
@@ -303,15 +306,15 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     from each health probe's `latencyMs`, and live WARP refreshes it with each successful
     tunnel probe. Failed WARP probes keep the previous value.
   - `traffic.country` is the ISO alpha-2 exit country. Hosts fill it for WARP from
-    Aether's `gool exit` line or the trace probe's `loc`, and for WARP it always matches
+    Aether's `gool exit`/`masque exit` line or the trace probe's `loc`, and for WARP it always matches
     the selected `warpCountry` (wrong-country live colo events are ignored). Relays may
     leave it null; the UI falls back to mapping `traffic.colo` through a built-in
     Cloudflare colo → country table (e.g. `FRA` → `DE`, `LHR` → `GB`). `traffic.pingMs`,
     `traffic.country` and `traffic.colo` reset to null whenever the tunnel disconnects,
     errors, starts connecting or switches node.
-- Health test: request `https://<address>:<port>/health?probe=1` with a 6s timeout.
-  `latencyMs` is the rounded round-trip time, `colo` comes from JSON (`colo`). A node is
-  online only on HTTP 200 with `ok: true`.
+- Health test: request `https://<address>:<port>/health?probe=1` with a 6s timeout, up
+  to 8 relays at once. `latencyMs` is the rounded round-trip time, `colo` comes from JSON
+  (`colo`). A node is online only on HTTP 200 with `ok: true`.
 - Engine:
   - Desktop uses `sing-box` (TUN inbound in normal mode, mixed proxy on 127.0.0.1:7890
     when `MESH_PROXY_ONLY=1`). Clash API on 127.0.0.1:9099 supplies traffic totals.
@@ -327,11 +330,13 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     proxy instead of leaking or breaking sites that depend on proxied DNS.
   - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`. WARP
     runs `libaether.so` from `applicationInfo.nativeLibraryDir` with the same flags plus
-    `--native-lib-dir <nativeLibraryDir>` (`--gool --turbo -4 --quick-reconnect
-    --exit-loc <CC>` then `--nat64 <CC>` or `--handshake-via <CC>`, `--native-lib-dir
+    `--native-lib-dir <nativeLibraryDir>` (`--masque` for IR, otherwise `--gool`, then
+    `--turbo -4 --quick-reconnect --exit-loc <CC>` and either `--nat64 <CC>`,
+    `--handshake-via <CC>` or neither for IR, then `--native-lib-dir
     <nativeLibraryDir>`, `--bind 127.0.0.1:<aetherPort> --masque-config
     <filesDir>/aether/warp-masque.toml --log-level info`) and points the Xray `proxy`
-    outbound at its loopback SOCKS5 port. The Psiphon helper is packaged beside it as
+    outbound at its loopback SOCKS5 port. hev starts before Aether finishes connecting
+    so both overlap. The Psiphon helper is packaged beside it as
     `libpsiphon.so` and `liblyrebird.so`. Config, identities and helper state live in
     `<filesDir>/aether/`. Xray DNS uses
     `queryStrategy: "UseIPv4"` with IP-literal DoH URLs (`https://1.1.1.1/dns-query` /

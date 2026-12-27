@@ -877,7 +877,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             }
             if (attempt < attempts - 1) {
                 try {
-                    Thread.sleep(700)
+                    Thread.sleep(400)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     return null
@@ -930,7 +930,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 }
             }
             return try {
-                future.get(70, TimeUnit.SECONDS)
+                future.get(95, TimeUnit.SECONDS)
             } catch (_: Exception) {
                 EngineStartResult(false, "The tunnel did not start in time.")
             }

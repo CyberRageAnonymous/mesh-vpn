@@ -48,7 +48,7 @@ class MeshController {
     this.failoverWindowMs = options.failoverWindowMs ?? 60000;
     this.failoverMax = options.failoverMax ?? 3;
     this.verifyAttempts = options.verifyAttempts ?? 3;
-    this.verifyDelayMs = options.verifyDelayMs ?? 700;
+    this.verifyDelayMs = options.verifyDelayMs ?? 400;
     this.probeFailureLimit = options.probeFailureLimit ?? 3;
     this.tunnelProbeFailures = 0;
 

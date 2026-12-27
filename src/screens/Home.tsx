@@ -172,7 +172,7 @@ export function HomeScreen({
             </span>
             <span className="route-sub" style={{ display: "block" }}>
               {displayIsWarp
-                ? `Free WARP · gool MASQUE · ${warpCountryText}${colo ? ` · ${colo}` : ""}`
+                ? `Free WARP · ${state.settings.warpCountry === "IR" ? "MASQUE" : "gool MASQUE"} · ${warpCountryText}${colo ? ` · ${colo}` : ""}`
                 : `VLESS · WebSocket · TLS${colo ? ` · ${colo}` : ""}`}
             </span>
           </span>

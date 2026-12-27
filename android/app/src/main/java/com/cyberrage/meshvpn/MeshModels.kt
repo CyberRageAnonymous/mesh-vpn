@@ -47,18 +47,22 @@ data class MeshNode(
 const val WARP_NODE_ID = "aether-warp"
 
 val NAT64_WARP_COUNTRIES = listOf("NL", "GB", "FI", "US")
+// IR uses plain MASQUE like the first build, so it exits in Iran.
+val PLAIN_WARP_COUNTRIES = listOf("IR")
 // Tested from Iran with Aether's Psiphon handshake helper.
 val PSIPHON_WARP_COUNTRIES = listOf(
     "DE", "FR", "SE", "PL", "ES", "IT", "AT", "CH", "BE", "CZ", "DK", "NO",
     "RO", "IE", "LT", "RS", "CA", "AU", "SG", "JP", "IN", "ID",
 )
-val WARP_COUNTRIES = NAT64_WARP_COUNTRIES + PSIPHON_WARP_COUNTRIES
+val WARP_COUNTRIES = NAT64_WARP_COUNTRIES + PLAIN_WARP_COUNTRIES + PSIPHON_WARP_COUNTRIES
 const val DEFAULT_WARP_COUNTRY = "NL"
 val WARP_COUNTRY_ERROR = "WARP exit country must be one of ${WARP_COUNTRIES.joinToString(", ")}."
 
 fun isWarpCountry(value: String?): Boolean = value != null && value in WARP_COUNTRIES
 
 fun usesPsiphon(country: String): Boolean = country in PSIPHON_WARP_COUNTRIES
+
+fun usesPlainMasque(country: String): Boolean = country in PLAIN_WARP_COUNTRIES
 
 fun builtinWarpNode(): MeshNode = MeshNode(
     id = WARP_NODE_ID,

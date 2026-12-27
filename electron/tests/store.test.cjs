@@ -160,7 +160,7 @@ test("invalid saved warpCountry falls back to NL and keeps relays", (t) => {
       nodes: [
         { id: "link-keep", kind: "vless", name: "Keep", address: "keep.example.com", port: 443, uuid: UUID, path: "/mesh", source: "manual", createdAt: 2 },
       ],
-      settings: { warpCountry: "IR", smartRoute: false },
+      settings: { warpCountry: "RU", smartRoute: false },
     }),
   );
   const store = new AppStore({ dataDir: dir, platform: "linux", version: "0.1.0" });

@@ -4,7 +4,7 @@
 const { redact } = require("./redact.cjs");
 
 const PROBE_TIMEOUT_MS = 6000;
-const CONCURRENCY = 4;
+const CONCURRENCY = 8;
 const USER_AGENT = "MeshVPN/0.1.0";
 
 function probeScheme() {

@@ -21,7 +21,9 @@ const {
 } = require("../lib/engine.cjs");
 const {
   WARP_COUNTRIES,
+  parseAetherExit,
   usesPsiphon,
+  usesPlainMasque,
   findPsiphonBinary,
 } = require("../lib/aether.cjs");
 
@@ -289,6 +291,17 @@ test("Aether args, paths and WARP timeout match the contract", () => {
   assert.equal(psiphonArgs[psiphonArgs.indexOf("--handshake-via") + 1], "DE");
   assert.equal(psiphonArgs[psiphonArgs.indexOf("--psiphon-bin") + 1], "/opt/aether/pt/psiphon-tunnel-core");
   assert.equal(psiphonArgs[psiphonArgs.indexOf("--bind") + 1], "127.0.0.1:19876");
+  const irArgs = buildAetherArgs({
+    port: 19876,
+    configPath: "/tmp/mesh/aether/warp-masque.toml",
+    country: "IR",
+  });
+  assert.equal(irArgs[0], "--masque");
+  assert.equal(irArgs.includes("--gool"), false);
+  assert.equal(irArgs.includes("--nat64"), false);
+  assert.equal(irArgs.includes("--handshake-via"), false);
+  assert.equal(irArgs[irArgs.indexOf("--exit-loc") + 1], "IR");
+  assert.equal(irArgs[irArgs.indexOf("--bind") + 1], "127.0.0.1:19876");
   const defaultArgs = buildAetherArgs({ port: 19876, configPath: "/tmp/mesh/aether/warp-masque.toml" });
   assert.equal(defaultArgs[defaultArgs.indexOf("--exit-loc") + 1], "NL");
   assert.equal(defaultArgs[defaultArgs.indexOf("--nat64") + 1], "NL");
@@ -298,20 +311,24 @@ test("Aether args, paths and WARP timeout match the contract", () => {
   assert.throws(() => buildAetherArgs({ port: 0, configPath: "x" }), /valid loopback SOCKS port/);
   assert.throws(
     () => buildAetherArgs({ port: 19876, configPath: "x", country: "DE" }),
-    /Aether Psiphon helper is missing/,
+    /Aether Psiphon helper is missing\. Reinstall Mesh VPN or use NL, GB, FI, US or IR\./,
   );
   assert.throws(
-    () => buildAetherArgs({ port: 19876, configPath: "x", country: "IR" }),
-    /WARP exit country must be one of NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
+    () => buildAetherArgs({ port: 19876, configPath: "x", country: "RU" }),
+    /WARP exit country must be one of NL, GB, FI, US, IR, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
   );
 });
 
-test("WARP countries pick NAT64 or the Psiphon helper and find the helper binary", (t) => {
-  assert.equal(WARP_COUNTRIES.length, 26);
-  assert.equal(new Set(WARP_COUNTRIES).size, 26);
+test("WARP countries pick NAT64, plain MASQUE or the Psiphon helper and find the helper binary", (t) => {
+  assert.equal(WARP_COUNTRIES.length, 27);
+  assert.equal(new Set(WARP_COUNTRIES).size, 27);
   assert.equal(usesPsiphon("NL"), false);
+  assert.equal(usesPsiphon("IR"), false);
   assert.equal(usesPsiphon("DE"), true);
   assert.equal(usesPsiphon("ID"), true);
+  assert.equal(usesPlainMasque("IR"), true);
+  assert.equal(usesPlainMasque("NL"), false);
+  assert.equal(usesPlainMasque("DE"), false);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-psiphon-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fake = path.join(dir, "psiphon-tunnel-core");
@@ -325,6 +342,10 @@ test("parses colo from Aether logs and redacts captured tails", () => {
   assert.equal(parseColo("[info] gool exit: 104.28.192.66, GB via LHR, 505ms to cloudflare, warp on"), "LHR");
   assert.equal(parseColo("[info] connected via fra"), null);
   assert.equal(parseColo("no exit location"), null);
+  assert.deepEqual(
+    parseAetherExit("[INFO aether::exitloc] [+] masque exit: 104.28.214.168, IR via FRA, 597ms to cloudflare, warp on"),
+    { country: "IR", colo: "FRA" },
+  );
 
   const logs = [];
   const colos = [];
@@ -371,12 +392,17 @@ test("Aether exit logs for another country than the pick are ignored", () => {
   assert.equal(engine.country, "NL");
   assert.equal(engine.colo, "AMS");
   assert.deepEqual(seen, [{ colo: "AMS", country: "NL" }]);
+  engine.exitCountry = "IR";
+  engine.captureAetherOutput("[INFO aether::exitloc] [+] masque exit: 104.28.214.168, IR via FRA, 597ms to cloudflare, warp on\n");
+  assert.equal(engine.country, "IR");
+  assert.equal(engine.colo, "FRA");
+  assert.deepEqual(seen, [{ colo: "AMS", country: "NL" }, { colo: "FRA", country: "IR" }]);
 });
 
 test("Engine start rejects an unsupported WARP exit country", async () => {
   const engine = new Engine({ dataDir: os.tmpdir() });
   await assert.rejects(
-    () => engine.start({ node: warpNode, settings: { warpCountry: "IR" } }),
-    /WARP exit country must be one of NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
+    () => engine.start({ node: warpNode, settings: { warpCountry: "RU" } }),
+    /WARP exit country must be one of NL, GB, FI, US, IR, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
   );
 });

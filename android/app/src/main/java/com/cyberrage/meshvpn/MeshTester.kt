@@ -13,7 +13,7 @@ import javax.net.ssl.HttpsURLConnection
 // timeout and treat only HTTP 200 + {"ok":true} as online.
 
 const val PROBE_TIMEOUT_MS = 6000L
-const val PROBE_CONCURRENCY = 4
+const val PROBE_CONCURRENCY = 8
 
 private val COLO_RE = Regex("^[A-Za-z0-9_-]{1,12}$")
 

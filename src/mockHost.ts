@@ -25,6 +25,7 @@ const WARP_EXIT: Record<WarpCountry, { colo: string; pingMs: number }> = {
   GB: { colo: "LHR", pingMs: 31 },
   FI: { colo: "HEL", pingMs: 44 },
   US: { colo: "IAD", pingMs: 88 },
+  IR: { colo: "FRA", pingMs: 24 },
   DE: { colo: "FRA", pingMs: 42 },
   FR: { colo: "CDG", pingMs: 35 },
   SE: { colo: "ARN", pingMs: 50 },

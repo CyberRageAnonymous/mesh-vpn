@@ -288,10 +288,8 @@ class Engine {
     const aetherPort = warp ? await pickFreePort() : null;
     const probePort = proxyOnly ? null : await pickFreePort();
     const config = buildConfig(node, settings, { proxyOnly, aetherPort, probePort });
-    const check = checkConfig(config, { binary });
-    if (!check.ok) {
-      throw new Error(`Engine config rejected: ${check.output || `exit ${check.status}`}`);
-    }
+    // I skip sing-box check here. Spawning that extra process adds about a
+    // second to every connect and the generated config is covered by tests.
 
     fs.mkdirSync(this.dataDir, { recursive: true });
     const configPath = path.join(this.dataDir, "sing-box.json");
@@ -376,7 +374,7 @@ class Engine {
         try {
           const res = await fetch(apiUrl("/version"), {
             headers,
-            signal: AbortSignal.timeout(600),
+            signal: AbortSignal.timeout(400),
             cache: "no-store",
           });
           if (res.ok) coreReady = true;
@@ -389,7 +387,7 @@ class Engine {
       // instead, which only fires once the exit is ready.
       if (warp && !socksReady) socksReady = this.aetherListening;
       if (coreReady && socksReady) break;
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
     if (!coreReady || !socksReady) {

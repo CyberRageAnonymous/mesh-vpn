@@ -1,5 +1,6 @@
 import { useState, type CSSProperties } from "react";
 import {
+  AtSign,
   ChevronRight,
   Code2,
   Copy,
@@ -12,6 +13,7 @@ import {
   Power,
   Route,
   ScrollText,
+  Send,
   ShieldAlert,
   Shuffle,
   Sparkles,
@@ -241,6 +243,38 @@ export function SettingsScreen({
           <span className="setting-text">
             <span className="setting-name" style={{ display: "block" }}>Source &amp; releases</span>
             <span className="setting-desc" style={{ display: "block" }}>github.com/CyberRageAnonymous/mesh-vpn</span>
+          </span>
+          <ExternalLink className="setting-chevron" size={17} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="setting-row pressable"
+          style={{ borderTop: "1px solid var(--stroke-soft)" }}
+          onClick={() => void actions.openExternal("https://t.me/cyberrageofficial")}
+          aria-label="Telegram channel"
+        >
+          <span className="setting-icon tint-cyan" aria-hidden="true">
+            <Send size={19} strokeWidth={2.1} />
+          </span>
+          <span className="setting-text">
+            <span className="setting-name" style={{ display: "block" }}>Telegram channel</span>
+            <span className="setting-desc" style={{ display: "block" }}>t.me/cyberrageofficial</span>
+          </span>
+          <ExternalLink className="setting-chevron" size={17} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="setting-row pressable"
+          style={{ borderTop: "1px solid var(--stroke-soft)" }}
+          onClick={() => void actions.openExternal("https://x.com/CyberRageAnon")}
+          aria-label="CyberRage on X"
+        >
+          <span className="setting-icon tint-violet" aria-hidden="true">
+            <AtSign size={19} strokeWidth={2.1} />
+          </span>
+          <span className="setting-text">
+            <span className="setting-name" style={{ display: "block" }}>X account</span>
+            <span className="setting-desc" style={{ display: "block" }}>x.com/CyberRageAnon</span>
           </span>
           <ExternalLink className="setting-chevron" size={17} aria-hidden="true" />
         </button>

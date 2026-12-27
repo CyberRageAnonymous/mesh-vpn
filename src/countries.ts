@@ -3,10 +3,10 @@
 
 import type { WarpCountry } from "./types";
 
-// Ordered list for the built-in WARP exit picker. First four go through
-// Aether's NAT64 exits; the rest use its bundled Psiphon handshake helper.
+// Ordered list for the built-in WARP exit picker. NL/GB/FI/US use NAT64,
+// IR uses plain MASQUE (exits in Iran) and the rest use the Psiphon helper.
 export const WARP_COUNTRIES: WarpCountry[] = [
-  "NL", "GB", "FI", "US",
+  "NL", "GB", "FI", "US", "IR",
   "DE", "FR", "SE", "PL", "ES", "IT", "AT", "CH", "BE", "CZ", "DK", "NO",
   "RO", "IE", "LT", "RS", "CA", "AU", "SG", "JP", "IN", "ID",
 ];

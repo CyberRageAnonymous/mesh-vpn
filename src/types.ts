@@ -17,6 +17,7 @@ export type WarpCountry =
   | "GB"
   | "FI"
   | "US"
+  | "IR"
   | "DE"
   | "FR"
   | "SE"

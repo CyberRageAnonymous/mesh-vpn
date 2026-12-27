@@ -239,15 +239,15 @@ function WarpCard({
           })}
         </div>
         <p className="warp-exit-note">
-          26 exits, scroll for all. Aether exits here for real — WARP refuses any other
-          country. NL, GB, FI and US use NAT64; the rest use Aether's bundled Psiphon
-          handshake.
+          27 exits, scroll for all. Aether exits here for real — WARP refuses any other
+          country. NL, GB, FI and US use NAT64, IR uses plain MASQUE, and the rest use
+          Aether's bundled Psiphon handshake.
         </p>
       </div>
 
       <div className="node-foot">
         <span className="proto-chip">WARP</span>
-        <span className="proto-chip">GOOL</span>
+        <span className="proto-chip">{selectedCountry === "IR" ? "MASQUE" : "GOOL"}</span>
         <span className="proto-chip">BUILT IN</span>
         <span className="proto-chip">EXIT {shownExit}</span>
       </div>
@@ -454,10 +454,10 @@ export function MeshScreen({
       <aside className="glass note-card rise" style={{ "--d": 5 } as CSSProperties}>
         <Info size={18} strokeWidth={2.1} aria-hidden="true" style={{ color: "var(--cyan)", flex: "none", marginTop: 1 }} />
         <p className="note-text">
-          Free Aether WARP exits outside Iran through Aether's gool mode (WireGuard inside
-          MASQUE), no account needed. NL, GB, FI and US go through NAT64; the extra countries
-          use Aether's bundled Psiphon helper for the handshake, then traffic goes direct. My
-          edge relays carry TCP over WebSocket, so UDP falls back to TCP on a relay — calls
+          Free Aether WARP, no account needed. NL, GB, FI and US go through gool with NAT64;
+          the extra countries use Aether's bundled Psiphon helper for the handshake, then
+          traffic goes direct. IR uses plain MASQUE and exits in Iran, like the first build.
+          My edge relays carry TCP over WebSocket, so UDP falls back to TCP on a relay — calls
           and games still work, just with a little extra patience.
         </p>
       </aside>

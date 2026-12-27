@@ -90,7 +90,7 @@ class MeshVpnService : VpnService() {
         const val CHANNEL_ID = "mesh_vpn"
         const val NOTIF_ID = 1001
         private val AETHER_COLO_RE = Regex("""\bvia\s+([A-Z]{3})\b""")
-        private val AETHER_EXIT_RE = Regex("""gool\s+exit:\s*[^,\r\n]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b""")
+        private val AETHER_EXIT_RE = Regex("""(?:gool|masque)\s+exit:\s*[^,\r\n]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b""")
 
         // Kept readable so the controller can poll traffic and health without
         // binding to the service instance.
@@ -415,16 +415,7 @@ class MeshVpnService : VpnService() {
         core = xray
         activeCore = xray
 
-        if (node.kind == "warp") {
-            val proc = aetherProcess
-            val port = aetherPort
-            if (proc == null || port == null || !waitForAetherListening(proc, port)) {
-                failStart(node.id, aetherStartFailure(proc))
-                return
-            }
-            aetherListening = true
-        }
-
+        // Start hev right away so it is ready while Aether is still connecting.
         val hevOk = try {
             TProxyService.TProxyStartService(hevFile.absolutePath, pfd.fd)
         } catch (err: Throwable) {
@@ -440,11 +431,11 @@ class MeshVpnService : VpnService() {
         // moment to parse the YAML and confirm it is running.
         var hevAlive = false
         try {
-            Thread.sleep(180)
+            Thread.sleep(40)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        for (attempt in 0 until 8) {
+        for (attempt in 0 until 20) {
             val running = try {
                 TProxyService.TProxyIsRunning()
             } catch (_: Throwable) {
@@ -455,7 +446,7 @@ class MeshVpnService : VpnService() {
                 break
             }
             try {
-                Thread.sleep(80)
+                Thread.sleep(20)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 break
@@ -467,7 +458,13 @@ class MeshVpnService : VpnService() {
         }
         if (node.kind == "warp") {
             val proc = aetherProcess
-            if (proc == null || !proc.isAlive || aetherStopping || !aetherListening) {
+            val port = aetherPort
+            if (proc == null || port == null || !waitForAetherListening(proc, port)) {
+                failStart(node.id, aetherStartFailure(proc))
+                return
+            }
+            aetherListening = true
+            if (!proc.isAlive || aetherStopping) {
                 failStart(node.id, aetherStartFailure(proc))
                 return
             }
@@ -546,16 +543,18 @@ class MeshVpnService : VpnService() {
 
     private fun spawnAether(node: MeshNode, binary: File, country: String?): Int {
         // Aether checks --exit-loc before serving SOCKS and every 60s, so pin
-        // the exit to the selected country. NL/GB/FI/US use a matching NAT64;
-        // the other countries do the HTTP/3 handshake through Psiphon there.
+        // the exit to the selected country. IR uses plain MASQUE (exits in
+        // Iran). NL/GB/FI/US use a matching NAT64; the rest handshake through
+        // Psiphon there.
         val exitCountry = if (isWarpCountry(country)) country!! else DEFAULT_WARP_COUNTRY
+        val plain = usesPlainMasque(exitCountry)
         val psiphon = usesPsiphon(exitCountry)
         if (
             psiphon &&
             (!File(applicationInfo.nativeLibraryDir, "libpsiphon.so").exists() ||
                 !File(applicationInfo.nativeLibraryDir, "liblyrebird.so").exists())
         ) {
-            throw IllegalStateException("Aether Psiphon helper is missing in this build. Reinstall Mesh VPN or use NL, GB, FI or US.")
+            throw IllegalStateException("Aether Psiphon helper is missing in this build. Reinstall Mesh VPN or use NL, GB, FI, US or IR.")
         }
         val aetherDir = File(filesDir, "aether").apply { mkdirs() }
         val port = findFreeLoopbackPort()
@@ -571,7 +570,7 @@ class MeshVpnService : VpnService() {
         val args = mutableListOf(
             binary.absolutePath,
             // gool = WireGuard inside MASQUE.
-            "--gool",
+            if (plain) "--masque" else "--gool",
             "--turbo",
             "-4",
             "--quick-reconnect",
@@ -580,7 +579,7 @@ class MeshVpnService : VpnService() {
         )
         if (psiphon) {
             args += listOf("--handshake-via", exitCountry)
-        } else {
+        } else if (!plain) {
             args += listOf("--nat64", exitCountry)
         }
         args += listOf(
@@ -685,7 +684,7 @@ class MeshVpnService : VpnService() {
             // accepted; a TCP connect could win before that check.
             if (aetherSocksReady) return true
             try {
-                Thread.sleep(200)
+                Thread.sleep(50)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return false
