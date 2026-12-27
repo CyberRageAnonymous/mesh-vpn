@@ -8,7 +8,7 @@ import type {
   Subscription,
   WarpCountry,
 } from "./types";
-import { WARP_COUNTRIES, countryFromColo } from "./countries";
+import { WARP_COUNTRIES, WARP_COUNTRY_ERROR, countryFromColo } from "./countries";
 
 // Fake host for browser preview (Vite dev / screenshots). Same JSON-RPC
 // shape as the real Electron/Android hosts; only used when window.MeshHost
@@ -25,6 +25,28 @@ const WARP_EXIT: Record<WarpCountry, { colo: string; pingMs: number }> = {
   GB: { colo: "LHR", pingMs: 31 },
   FI: { colo: "HEL", pingMs: 44 },
   US: { colo: "IAD", pingMs: 88 },
+  DE: { colo: "FRA", pingMs: 42 },
+  FR: { colo: "CDG", pingMs: 35 },
+  SE: { colo: "ARN", pingMs: 50 },
+  PL: { colo: "WAW", pingMs: 45 },
+  ES: { colo: "MAD", pingMs: 55 },
+  IT: { colo: "MXP", pingMs: 50 },
+  AT: { colo: "VIE", pingMs: 55 },
+  CH: { colo: "ZRH", pingMs: 48 },
+  BE: { colo: "AMS", pingMs: 40 },
+  CZ: { colo: "PRG", pingMs: 48 },
+  DK: { colo: "CPH", pingMs: 44 },
+  NO: { colo: "CPH", pingMs: 48 },
+  RO: { colo: "OTP", pingMs: 60 },
+  IE: { colo: "DUB", pingMs: 52 },
+  LT: { colo: "HEL", pingMs: 58 },
+  RS: { colo: "VIE", pingMs: 60 },
+  CA: { colo: "YYZ", pingMs: 82 },
+  AU: { colo: "SYD", pingMs: 112 },
+  SG: { colo: "SIN", pingMs: 120 },
+  JP: { colo: "NRT", pingMs: 125 },
+  IN: { colo: "BOM", pingMs: 100 },
+  ID: { colo: "SIN", pingMs: 130 },
 };
 
 function clone<T>(value: T): T {
@@ -405,7 +427,7 @@ export function createMockHost(emit: Emit) {
             patch.warpCountry !== undefined &&
             (typeof patch.warpCountry !== "string" || !WARP_COUNTRIES.includes(patch.warpCountry as WarpCountry))
           ) {
-            return fail("WARP exit country must be NL, GB, FI or US.");
+            return fail(WARP_COUNTRY_ERROR);
           }
           state.settings = { ...state.settings, ...patch };
           if (patch.warpCountry !== undefined) {

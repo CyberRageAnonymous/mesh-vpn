@@ -153,8 +153,9 @@ default to `address`; missing path defaults to `/mesh`; port defaults to `443`.
 
 Settings validation on both hosts: `theme` is `system | dark | light` (default `system`),
 `style` is `lite | glass` (default `lite`), `dns` is `cloudflare | google`, and
-`warpCountry` is `NL | GB | FI | US` (default `NL`). Bad `warpCountry` errors with exactly
-`WARP exit country must be NL, GB, FI or US.`. Old saved state without `style` loads as
+`warpCountry` is one of `NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID`
+(default `NL`). Bad `warpCountry` errors with exactly
+`WARP exit country must be one of NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID.`. Old saved state without `style` loads as
 `lite`; missing or invalid `warpCountry` loads as `NL` without touching saved relays.
 `updateSettings` rejects bad values with a clear English error. Changing `warpCountry`
 logs `Aether WARP exit country set to <CC>.`. If WARP is live, the host reconnects it to
@@ -191,35 +192,44 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   subscription or manual form. Health checks skip `kind: "warp"`; the `health` map is not
   required to have an entry for it.
 - The Aether engine is the official `CluvexStudio/Aether` CLI pinned to `v2.5.0`, fetched
-  by `scripts/fetch-aether.mjs` into `resources/bin/aether[.exe]` for desktop and
-  `android/app/src/main/jniLibs/<abi>/libaether.so` for Android. It is free, needs no
+  by `scripts/fetch-aether.mjs` into `resources/bin/aether[.exe]` plus its `pt/` Psiphon
+  helper (`psiphon-tunnel-core[.exe]`, `lyrebird[.exe]`) and `LICENSES/` for desktop, and
+  `android/app/src/main/jniLibs/<abi>/libaether.so`, `libpsiphon.so`, `liblyrebird.so`
+  plus licenses under `assets/aether/LICENSES/` for Android. It is free, needs no
   account or config, and uses the MASQUE carrier (gool: WireGuard inside MASQUE) to reach
   Cloudflare WARP. Plain MASQUE/WARP from Iran exits in Iran because WARP tags the session
-  with the country of the address that opened it, so gool dials its WireGuard hop through
-  a public NAT64 in NL/GB/FI/US and the exit IP lands outside Iran. Nested gool adds a
-  little latency vs plain single MASQUE, but gives a foreign exit. No extra helper binary
-  is needed.
+  with the country of the address that opened it, so gool reaches a foreign exit in one of
+  two ways. NL, GB, FI and US dial their WireGuard hop through a matching public NAT64
+  (`--nat64 <CC>`). The other 22 — DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE,
+  LT, RS, CA, AU, SG, JP, IN and ID — use the bundled Psiphon helper for the HTTP/3
+  handshake from that country (`--handshake-via <CC>`), then carry traffic direct. All 26
+  were tested from Iran and exited in the picked country.
 - Hosts run Aether as a local SOCKS5-only upstream, then route the existing tunnel core
   through it: desktop sing-box outbound `socks` -> `127.0.0.1:<aetherPort>`, Android
   Xray-core outbound `socks` -> the same loopback port behind hev-socks5-tunnel. Keep
   DNS interception, kill switch, stats and traffic accounting in the local core.
-- Aether invocation (non-interactive): `--gool --turbo -4 --quick-reconnect --exit-loc <CC>
-  --nat64 <CC> --bind 127.0.0.1:<aetherPort> --masque-config
+- Aether invocation (non-interactive): `--gool --turbo -4 --quick-reconnect --exit-loc <CC>`
+  then either `--nat64 <CC>` (NL/GB/FI/US) or `--handshake-via <CC> --psiphon-bin <path>`
+  (all other countries), then `--bind 127.0.0.1:<aetherPort> --masque-config
   <dataDir>/aether/warp-masque.toml --log-level info`, where `<CC>` is the selected
-  `settings.warpCountry`. The pinned Aether's gool NAT64 supports only NL, GB, FI and US,
-  so those are the only offered exits and both flags are pinned to the pick.
+  `settings.warpCountry`. On Android it also passes `--native-lib-dir
+  <applicationInfo.nativeLibraryDir>` and no `--psiphon-bin`; Aether finds `libpsiphon.so`
+  and `liblyrebird.so` there. Desktop finds the helper through `MESH_PSIPHON_PATH`, beside
+  `aether` in `pt/`, packaged `resources/bin/pt/`, or the repo `resources/bin/pt/`.
   `--exit-loc <CC>` refuses any tunnel whose exit country is not `<CC>` (checked before
   SOCKS opens and every 60s), so a wrong exit means no SOCKS listener rather than a
-  mismatched or IR leak. `--nat64 <CC>` picks the matching inside-Iran NAT64 and skips
-  Aether's slow auto-probing. `--quick-reconnect` still reuses the cached MASQUE gateway.
-  Keep `warp-masque.toml`, Aether's `warp-masque-lastconn.toml`, and
-  `warp-masque-gool.toml` (the gool WireGuard identity) between runs so later connects
-  load the saved identities and cached gateway instead of registering/scanning again; the
-  first connect registers the gool identity once. Start Aether and the local core
-  together to overlap boot time. Readiness waits for Aether's `socks5 server listening`
-  log line (not a TCP connect, because Aether binds the port before the tunnel is ready)
-  plus the core Clash API/process (up to 60s for a first scan). On stop kill Aether and
-  keep the identity files.
+  mismatched or IR leak. In NAT64 mode `--nat64 <CC>` picks the matching inside-Iran
+  NAT64 and skips Aether's slow auto-probing; in helper mode `--handshake-via <CC>` uses
+  the helper for the handshake in the same country and no `--nat64` is passed.
+  `--quick-reconnect` still reuses the cached MASQUE gateway. Keep `warp-masque.toml`,
+  Aether's `warp-masque-lastconn.toml`, `warp-masque-gool.toml` (the gool WireGuard
+  identity), and the helper's state under `aether/` between runs so later connects load
+  the saved identities and cached gateway instead of registering/scanning again; the
+  first connect registers the gool identity once. Start Aether and the local core together
+  to overlap boot time. Readiness waits for Aether's `socks5 server listening` log line
+  (not a TCP connect, because Aether binds the port before the tunnel is ready) plus the
+  core Clash API/process (up to 90s, since a helper handshake can take 30-45s). On stop
+  kill Aether and keep the identity files and helper state.
 - If Aether exits or its listener disappears while live, treat it as an engine drop and
   follow the failover rules below. Parse Aether's exit-location log line
   (`gool exit: <ip>, <CC> via <COLO>`) and set `traffic.colo` and `traffic.country` while
@@ -238,7 +248,10 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   ping/country/colo and bumps a failure counter. Any good matching probe resets it.
   Three failed ticks in a row count as a drop: stop the engine, log `Aether WARP stopped
   passing traffic.`, reset the live traffic fields and follow the failover rules.
-- A missing Aether binary is a normal connect error, never a crash.
+- A missing Aether binary is a normal connect error, never a crash. A missing Psiphon
+  helper on a non-NAT64 country is also a normal connect error
+  (`Aether Psiphon helper is missing. Reinstall Mesh VPN or use NL, GB, FI or US.`); the
+  four NAT64 exits still work without it.
 
 ## Connectivity verification (both hosts)
 
@@ -306,17 +319,21 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     its local SOCKS5 port (random free loopback port); `MESH_PROXY_ONLY=1` also works
     with WARP. TUN mode adds a hidden loopback mixed inbound on a free port for the
     tunnel probe. `route.auto_detect_interface` is on, and WARP TUN also sets
-    `route.find_process` plus a first rule sending `process_name` `aether`/`aether.exe`
-    to `direct`, so Aether's own upstream packets never loop back into the TUN. Route
+    `route.find_process` plus a first rule sending `process_name` `aether`/`aether.exe`,
+    `psiphon-tunnel-core`/`psiphon-tunnel-core.exe` and `lyrebird`/`lyrebird.exe` to
+    `direct`, so Aether and its bundled helper never loop back into the TUN. Route
     rules include `{ action: "hijack-dns", port: 53 }` before the `ip_is_private`
     direct rule, so router/LAN DNS is answered by the remote DoH server through the
     proxy instead of leaking or breaking sites that depend on proxied DNS.
   - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`. WARP
-    runs `libaether.so` from `applicationInfo.nativeLibraryDir` with the same flags
-    (`--gool --turbo -4 --quick-reconnect --exit-loc <CC> --nat64 <CC> --bind
-    127.0.0.1:<aetherPort> --masque-config <filesDir>/aether/warp-masque.toml
-    --log-level info`) and points the Xray `proxy` outbound at its loopback SOCKS5 port.
-    Config and identities live in `<filesDir>/aether/`. Xray DNS uses
+    runs `libaether.so` from `applicationInfo.nativeLibraryDir` with the same flags plus
+    `--native-lib-dir <nativeLibraryDir>` (`--gool --turbo -4 --quick-reconnect
+    --exit-loc <CC>` then `--nat64 <CC>` or `--handshake-via <CC>`, `--native-lib-dir
+    <nativeLibraryDir>`, `--bind 127.0.0.1:<aetherPort> --masque-config
+    <filesDir>/aether/warp-masque.toml --log-level info`) and points the Xray `proxy`
+    outbound at its loopback SOCKS5 port. The Psiphon helper is packaged beside it as
+    `libpsiphon.so` and `liblyrebird.so`. Config, identities and helper state live in
+    `<filesDir>/aether/`. Xray DNS uses
     `queryStrategy: "UseIPv4"` with IP-literal DoH URLs (`https://1.1.1.1/dns-query` /
     `https://8.8.8.8/dns-query`), and Xray's loopback SOCKS inbound is the probe target.
     WARP lets remaining UDP (QUIC, calls) reach the `proxy` outbound because Aether

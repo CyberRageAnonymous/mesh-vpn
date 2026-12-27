@@ -546,8 +546,17 @@ class MeshVpnService : VpnService() {
 
     private fun spawnAether(node: MeshNode, binary: File, country: String?): Int {
         // Aether checks --exit-loc before serving SOCKS and every 60s, so pin
-        // both the exit and the NAT64 hop to the selected country.
+        // the exit to the selected country. NL/GB/FI/US use a matching NAT64;
+        // the other countries do the HTTP/3 handshake through Psiphon there.
         val exitCountry = if (isWarpCountry(country)) country!! else DEFAULT_WARP_COUNTRY
+        val psiphon = usesPsiphon(exitCountry)
+        if (
+            psiphon &&
+            (!File(applicationInfo.nativeLibraryDir, "libpsiphon.so").exists() ||
+                !File(applicationInfo.nativeLibraryDir, "liblyrebird.so").exists())
+        ) {
+            throw IllegalStateException("Aether Psiphon helper is missing in this build. Reinstall Mesh VPN or use NL, GB, FI or US.")
+        }
         val aetherDir = File(filesDir, "aether").apply { mkdirs() }
         val port = findFreeLoopbackPort()
         aetherStopping = false
@@ -559,24 +568,32 @@ class MeshVpnService : VpnService() {
         lastAetherCountry = null
         synchronized(aetherLogLock) { aetherLines.clear() }
         val config = File(aetherDir, "warp-masque.toml")
-        val proc = ProcessBuilder(
+        val args = mutableListOf(
             binary.absolutePath,
-            // gool = WireGuard inside MASQUE through a foreign NAT64.
+            // gool = WireGuard inside MASQUE.
             "--gool",
             "--turbo",
             "-4",
             "--quick-reconnect",
             "--exit-loc",
             exitCountry,
-            "--nat64",
-            exitCountry,
+        )
+        if (psiphon) {
+            args += listOf("--handshake-via", exitCountry)
+        } else {
+            args += listOf("--nat64", exitCountry)
+        }
+        args += listOf(
+            "--native-lib-dir",
+            applicationInfo.nativeLibraryDir,
             "--bind",
             "127.0.0.1:$port",
             "--masque-config",
             config.absolutePath,
             "--log-level",
             "info",
-        ).directory(aetherDir).redirectErrorStream(true).start()
+        )
+        val proc = ProcessBuilder(args).directory(aetherDir).redirectErrorStream(true).start()
         aetherProcess = proc
         aetherNodeId = node.id
         val reader = Thread(Runnable { readAetherOutput(proc, node.id) }, "mesh-aether").apply { isDaemon = true }
@@ -660,7 +677,7 @@ class MeshVpnService : VpnService() {
     }
 
     private fun waitForAetherListening(proc: Process, port: Int): Boolean {
-        val deadline = System.currentTimeMillis() + 60_000L
+        val deadline = System.currentTimeMillis() + 90_000L
         while (System.currentTimeMillis() < deadline) {
             if (aetherStopping || shuttingDown) return false
             if (!proc.isAlive) return false

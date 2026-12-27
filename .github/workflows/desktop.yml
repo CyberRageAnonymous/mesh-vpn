@@ -94,8 +94,10 @@ jobs:
       - name: Verify bundled cores
         shell: bash
         run: |
-          ls -lh resources/bin/
+          ls -lh resources/bin/ resources/bin/pt/
           test -n "$(ls -A resources/bin)"
+          test -f resources/bin/pt/psiphon-tunnel-core || test -f resources/bin/pt/psiphon-tunnel-core.exe
+          test -f resources/bin/pt/lyrebird || test -f resources/bin/pt/lyrebird.exe
 
       # I don't have Apple/Windows certificates, so these packages are unsigned
       # test builds. On macOS the app still gets an ad-hoc signature so arm64

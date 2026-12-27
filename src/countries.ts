@@ -3,8 +3,14 @@
 
 import type { WarpCountry } from "./types";
 
-// Ordered list for the built-in WARP exit picker.
-export const WARP_COUNTRIES: WarpCountry[] = ["NL", "GB", "FI", "US"];
+// Ordered list for the built-in WARP exit picker. First four go through
+// Aether's NAT64 exits; the rest use its bundled Psiphon handshake helper.
+export const WARP_COUNTRIES: WarpCountry[] = [
+  "NL", "GB", "FI", "US",
+  "DE", "FR", "SE", "PL", "ES", "IT", "AT", "CH", "BE", "CZ", "DK", "NO",
+  "RO", "IE", "LT", "RS", "CA", "AU", "SG", "JP", "IN", "ID",
+];
+export const WARP_COUNTRY_ERROR = `WARP exit country must be one of ${WARP_COUNTRIES.join(", ")}.`;
 
 const CC_RE = /^[A-Z]{2}$/;
 
@@ -33,10 +39,12 @@ const COLO_TO_CC: Record<string, string> = {
   LHR: "GB", MAN: "GB", EDI: "GB", BHX: "GB",
   // Western Europe
   AMS: "NL", CDG: "FR", MRS: "FR", LYS: "FR",
+  BRU: "BE", ANR: "BE", LGG: "BE",
   MAD: "ES", BCN: "ES", LIS: "PT",
   MXP: "IT", FCO: "IT", BLQ: "IT",
   ZRH: "CH", GVA: "CH", VIE: "AT", PRG: "CZ",
   WAW: "PL", KRK: "PL", BUD: "HU", OTP: "RO", BUH: "RO", SOF: "BG",
+  DUB: "IE", BEG: "RS",
   // Middle East / Gulf
   IST: "TR", SAW: "TR", DXB: "AE", DOH: "QA", RUH: "SA", JED: "SA",
   KWI: "KW", BAH: "BH", MCT: "OM", TLV: "IL",

@@ -14,6 +14,8 @@ const {
   masqueConfigPath,
   buildAetherArgs,
   findAetherBinary,
+  findPsiphonBinary,
+  usesPsiphon,
   parseColo,
   parseAetherExit,
   aetherLogTail,
@@ -23,7 +25,7 @@ const {
 } = require("./aether.cjs");
 
 const READY_TIMEOUT_MS = 8000;
-const WARP_READY_TIMEOUT_MS = 60000;
+const WARP_READY_TIMEOUT_MS = 90000;
 const POLL_INTERVAL_MS = 1000;
 const STOP_TIMEOUT_MS = 3000;
 const USER_AGENT = "MeshVPN/0.1.0";
@@ -158,9 +160,19 @@ function buildConfig(node, settings = {}, options = {}) {
 
   const routeRules = [];
   if (warp && !proxyOnly) {
-    // Aether needs a direct path to Cloudflare for its own MASQUE/NAT64 hop.
-    // Without this rule its packets hit the TUN and loop right back to Aether.
-    routeRules.push({ process_name: ["aether", "aether.exe"], outbound: "direct" });
+    // Aether and its Psiphon helper need a direct path to Cloudflare.
+    // Without this rule their packets hit the TUN and loop right back.
+    routeRules.push({
+      process_name: [
+        "aether",
+        "aether.exe",
+        "psiphon-tunnel-core",
+        "psiphon-tunnel-core.exe",
+        "lyrebird",
+        "lyrebird.exe",
+      ],
+      outbound: "direct",
+    });
   }
   // LAN DNS (192.168.x.1) is a private IP, so without this rule it escaped
   // direct through the ip_is_private rule and some Google/QUIC sites broke.
@@ -273,6 +285,7 @@ class Engine {
     await this.stop();
     const binary = findBinary();
     const aetherBinary = warp ? findAetherBinary() : null;
+    const psiphonBin = warp && usesPsiphon(exitCountry) ? findPsiphonBinary(aetherBinary) : null;
     const aetherPort = warp ? await pickFreePort() : null;
     const probePort = proxyOnly ? null : await pickFreePort();
     const config = buildConfig(node, settings, { proxyOnly, aetherPort, probePort });
@@ -315,7 +328,7 @@ class Engine {
       const masqueConfig = masqueConfigPath(this.dataDir);
       const aether = spawn(
         aetherBinary,
-        buildAetherArgs({ port: aetherPort, configPath: masqueConfig, country: exitCountry }),
+        buildAetherArgs({ port: aetherPort, configPath: masqueConfig, country: exitCountry, psiphonBin }),
         { cwd: aetherDir, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
       );
       this.aetherChild = aether;

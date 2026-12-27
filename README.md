@@ -8,8 +8,8 @@ It has the same calm English UI on desktop and Android: Lite is the default flat
 
 ## What it does
 
-- Free built-in **Aether WARP** node: no account, no config, no relay, no extra helpers needed. It runs the official `CluvexStudio/Aether` CLI (`v2.5.0`) locally over the MASQUE carrier (gool: WireGuard inside MASQUE), dialing its hop through a public NAT64. I offer four exits — Netherlands (NL, default), United Kingdom (GB), Finland (FI) and United States (US) — picked from the WARP card in the Mesh tab. Both `--exit-loc <CC>` and `--nat64 <CC>` use the pick, so Aether refuses any other country instead of leaking an IR exit or mislabeling a different exit. Changing the pick while WARP is live reconnects to the new country for real; otherwise it just saves for next time.
-- Fast WARP path: the app skips Aether's interactive questions, keeps the WARP + gool identities and last gateway cache between runs, uses `--gool --turbo -4 --quick-reconnect --exit-loc <CC> --nat64 <CC>` (the explicit NAT64 skips slow auto-probing), and waits for Aether's own `socks5 server listening` log line instead of an early TCP connect that lied about being ready. It boots Aether together with the local tunnel core so cached connects finish in a few seconds instead of re-registering and scanning every time. The first connect registers the gool identity once, and nested gool adds a little latency vs plain MASQUE for the foreign exit.
+- Free built-in **Aether WARP** node: no account, no config, no relay. It runs the official `CluvexStudio/Aether` CLI (`v2.5.0`) locally over the MASQUE carrier (gool: WireGuard inside MASQUE), with 26 exit countries picked from the WARP card in the Mesh tab. Netherlands (NL, default), United Kingdom (GB), Finland (FI) and United States (US) dial through a matching public NAT64 (`--nat64 <CC>`). The other 22 — DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN and ID — use the Psiphon helper bundled with Aether (`--handshake-via <CC>`) for the HTTP/3 handshake, then traffic goes direct. `--exit-loc <CC>` uses the pick in both modes, so Aether refuses any other country instead of leaking an IR exit or mislabeling a different exit. I tested all 26 from Iran and each one exited in the picked country. Changing the pick while WARP is live reconnects to the new country for real; otherwise it just saves for next time.
+- Fast WARP path: the app skips Aether's interactive questions, keeps the WARP + gool identities and last gateway cache between runs, uses `--gool --turbo -4 --quick-reconnect --exit-loc <CC>` plus `--nat64 <CC>` for the four NAT64 exits or `--handshake-via <CC> --psiphon-bin <path>` for the rest, and waits up to 90s for Aether's own `socks5 server listening` log line instead of an early TCP connect that lied about being ready. The explicit NAT64 skips slow auto-probing, and cached NAT64 connects finish in a few seconds. Helper-handshake countries took roughly 17-44s from Iran on a fresh helper state. The first connect registers the gool identity once, and nested gool adds a little latency vs plain MASQUE for the foreign exit.
 - Runs a VLESS + WS + TLS relay on a Cloudflare Worker (`worker/`) for when you want your own edge.
 - Connects from desktop (Electron + sing-box) and Android (Xray-core via `libv2ray.aar` + `hev-socks5-tunnel.aar`). WARP is just another outbound behind the same TUN, kill switch, stats and logs.
 - Imports relays from a subscription URL, a `vless://` link, or manual entry.
@@ -22,7 +22,7 @@ It has the same calm English UI on desktop and Android: Lite is the default flat
 
 ## What it does not ship with
 
-There are no baked-in relays and no Cloudflare credentials in this repo. `resources/default-nodes.json` is empty on purpose. Real relay use means you deploy your own Worker, then import your own subscription URL or link. The Aether binary is not committed either — the fetch scripts download the pinned official release and verify its SHA-256 during builds.
+There are no baked-in relays and no Cloudflare credentials in this repo. `resources/default-nodes.json` is empty on purpose. Real relay use means you deploy your own Worker, then import your own subscription URL or link. The Aether binary, its bundled Psiphon helper (`pt/psiphon-tunnel-core` and `pt/lyrebird`, packaged as `libpsiphon.so` and `liblyrebird.so` on Android), and its licenses are not committed either — the fetch scripts download the pinned official release and verify its SHA-256 during builds.
 
 ## Quick start (desktop)
 
@@ -36,13 +36,13 @@ npm run dev
 ```
 
 - `npm run fetch:core` downloads the official sing-box `1.14.11` binary into `resources/bin/` for your platform.
-- `npm run fetch:aether` downloads the pinned official Aether `v2.5.0` binary + license files into `resources/bin/` (checksum verified). Without it the app still runs relays, and picking Aether WARP shows a clear "engine is missing" error.
+- `npm run fetch:aether` downloads the pinned official Aether `v2.5.0` binary, its `pt/` Psiphon helper and license files into `resources/bin/` (checksum verified). Without it the app still runs relays, and picking Aether WARP shows a clear "engine is missing" error. The four NAT64 countries still work if only the helper is missing; the extra countries show a clear helper error.
 - `npm run dev` starts Vite. Browser preview uses the built-in demo host (`mockHost`) so the UI can be worked on without a real tunnel. The demo never ships fake nodes through the real desktop host.
 - `npm start` builds the UI and launches Electron.
 - `npm run build:ui` runs TypeScript checks and builds `dist/`.
 - `npm run test:desktop` runs the desktop unit tests.
 
-Aether keeps its WARP + gool identities and last working gateway in `<dataDir>/aether/` (`warp-masque.toml`, `warp-masque-lastconn.toml`, `warp-masque-gool.toml`), so disconnects and app restarts keep the fast cached reconnect path.
+Aether keeps its WARP + gool identities and last working gateway in `<dataDir>/aether/` (`warp-masque.toml`, `warp-masque-lastconn.toml`, `warp-masque-gool.toml`), along with the Psiphon helper's state, so disconnects and app restarts keep the fast cached reconnect path. In desktop TUN mode the sing-box route sends Aether and the helper processes (`psiphon-tunnel-core`, `lyrebird`) direct so their handshake traffic never loops back into the TUN.
 
 Desktop packaging (output goes to `release/`):
 
@@ -52,7 +52,7 @@ npm run dist:win
 npm run dist:mac
 ```
 
-Linux targets AppImage + tar.gz. Windows targets NSIS. macOS targets dmg + zip (arm64 and x64, both packaged on Intel runners). Packaging uses `electron-builder.yml` and bundles `dist/`, `electron/`, `resources/bin` (sing-box + Aether + licenses) and `resources/default-nodes.json`.
+Linux targets AppImage + tar.gz. Windows targets NSIS. macOS targets dmg + zip (arm64 and x64, both packaged on Intel runners). Packaging uses `electron-builder.yml` and bundles `dist/`, `electron/`, `resources/bin` (sing-box + Aether + `pt/` Psiphon helper + licenses) and `resources/default-nodes.json`.
 
 If you need a local proxy-only run instead of TUN, set `MESH_PROXY_ONLY=1` before starting. Normal mode uses a TUN route. WARP works in both modes.
 
@@ -94,8 +94,8 @@ The APK lands at `android/app/build/outputs/apk/debug/app-debug.apk`.
 
 Notes:
 
-- `npm run fetch:aether:android` drops the pinned Aether `v2.5.0` binary into `android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaether.so` with its licenses in `assets/aether/LICENSES/`. CI runs this automatically. The binaries are gitignored, so a fresh local checkout needs the fetch step first. It adds roughly 60 MB to the debug APK because native libs are kept uncompressed for sideloading.
-- On Android, Aether runs from `nativeLibraryDir` as `libaether.so` with the same `--exit-loc <CC> --nat64 <CC>` flags, serves a local SOCKS5 port only when the exit matches the picked country, and Xray's `proxy` outbound points at it. The three state files (`warp-masque.toml`, `warp-masque-lastconn.toml`, `warp-masque-gool.toml`) live in the app's private `files/aether/` folder.
+- `npm run fetch:aether:android` drops the pinned Aether `v2.5.0` binary into `android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaether.so`, with the Psiphon helper beside it as `libpsiphon.so` and `liblyrebird.so`, plus licenses in `assets/aether/LICENSES/`. CI runs this automatically. The binaries are gitignored, so a fresh local checkout needs the fetch step first. It adds a lot to the debug APK (about 190 MB of native libs across the three ABIs before compression), so the debug APK is big.
+- On Android, Aether runs from `nativeLibraryDir` as `libaether.so` with `--native-lib-dir <nativeLibraryDir>`, `--exit-loc <CC>` and either `--nat64 <CC>` or `--handshake-via <CC>`, serves a local SOCKS5 port only when the exit matches the picked country, and Xray's `proxy` outbound points at it. If `libpsiphon.so` or `liblyrebird.so` is missing, the extra countries show a clear helper error and the four NAT64 exits still work. The three state files (`warp-masque.toml`, `warp-masque-lastconn.toml`, `warp-masque-gool.toml`) and the helper's state live in the app's private `files/aether/` folder.
 - `npm run sync:android` copies `dist/` into `android/app/src/main/assets/www/` (the WebView loads the same UI bundle).
 - Android uses a `VpnService`-based tunnel. The first connect asks for VPN permission. You need an emulator or a physical device. The Aether path execs the bundled native binary, so test that on your device before relying on it.
 - The engine is Xray-core (`libv2ray.aar`) plus `hev-socks5-tunnel.aar` in `android/app/libs/`.

@@ -1160,10 +1160,10 @@ test("engine start error clears live ping, country and colo", async (t) => {
 test("warpCountry setting validates, persists and logs without restarting a relay", async (t) => {
   const { controller, engine, dir } = setup(t);
   assert.equal(controller.snapshot().settings.warpCountry, "NL");
-  for (const bad of ["DE", "IR", "", null, 7, "nl"]) {
+  for (const bad of ["IR", "ZZ", "", null, 7, "nl"]) {
     await assert.rejects(
       () => controller.updateSettings({ patch: { warpCountry: bad } }),
-      (err) => err.message === "WARP exit country must be NL, GB, FI or US.",
+      (err) => err.message === "WARP exit country must be one of NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID.",
     );
   }
   assert.equal(controller.snapshot().settings.warpCountry, "NL");
@@ -1215,6 +1215,15 @@ test("changing warpCountry while WARP is connected reconnects to the new exit", 
   assert.equal(engine.startCalls[1].exitCountry, "FI");
   assert.equal(engine.startCalls[1].settings.warpCountry, "FI");
   assert.ok(state.logs.some((l) => /Aether WARP exit country set to FI\./.test(l.message)));
+
+  current = "DE";
+  exits.DE = { pingMs: 70, country: "DE", colo: "FRA" };
+  state = await controller.updateSettings({ patch: { warpCountry: "DE" } });
+  assert.equal(state.status, "connected");
+  assert.equal(state.traffic.country, "DE");
+  assert.equal(state.traffic.colo, "FRA");
+  assert.equal(engine.startCalls.length, 3);
+  assert.equal(engine.startCalls[2].exitCountry, "DE");
 });
 
 test("WARP connect rejects a mismatched or unknown exit country", async (t) => {

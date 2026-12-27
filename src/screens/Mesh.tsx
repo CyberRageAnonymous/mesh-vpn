@@ -239,7 +239,11 @@ function WarpCard({
             );
           })}
         </div>
-        <p className="warp-exit-note">Aether exits here for real — WARP refuses any other country.</p>
+        <p className="warp-exit-note">
+          26 exits, scroll for all. Aether exits here for real — WARP refuses any other
+          country. NL, GB, FI and US use NAT64; the rest use Aether's bundled Psiphon
+          handshake.
+        </p>
       </div>
 
       <div className="node-foot">
@@ -452,8 +456,10 @@ export function MeshScreen({
         <Info size={18} strokeWidth={2.1} aria-hidden="true" style={{ color: "var(--cyan)", flex: "none", marginTop: 1 }} />
         <p className="note-text">
           Free Aether WARP exits outside Iran through Aether's gool mode (WireGuard inside
-          MASQUE), no account needed. My edge relays carry TCP over WebSocket, so UDP falls
-          back to TCP on a relay — calls and games still work, just with a little extra patience.
+          MASQUE), no account needed. NL, GB, FI and US go through NAT64; the extra countries
+          use Aether's bundled Psiphon helper for the handshake, then traffic goes direct. My
+          edge relays carry TCP over WebSocket, so UDP falls back to TCP on a relay — calls
+          and games still work, just with a little extra patience.
         </p>
       </aside>
     </div>

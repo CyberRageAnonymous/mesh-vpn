@@ -19,6 +19,11 @@ const {
   masqueConfigPath,
   WARP_READY_TIMEOUT_MS,
 } = require("../lib/engine.cjs");
+const {
+  WARP_COUNTRIES,
+  usesPsiphon,
+  findPsiphonBinary,
+} = require("../lib/aether.cjs");
 
 const UUID = "11111111-2222-3333-4444-555555555555";
 const node = {
@@ -127,7 +132,7 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   assert.equal(warp.route.auto_detect_interface, true);
   assert.equal(warp.route.find_process, true);
   assert.deepEqual(warp.route.rules[0], {
-    process_name: ["aether", "aether.exe"],
+    process_name: ["aether", "aether.exe", "psiphon-tunnel-core", "psiphon-tunnel-core.exe", "lyrebird", "lyrebird.exe"],
     outbound: "direct",
   });
   assert.deepEqual(warp.route.rules[1], { action: "hijack-dns", port: 53 });
@@ -244,7 +249,7 @@ test("WARP config routes through Aether SOCKS5 and passes sing-box check for TUN
     } else {
       assert.equal(cfg.route.find_process, true);
       assert.deepEqual(cfg.route.rules[0], {
-        process_name: ["aether", "aether.exe"],
+        process_name: ["aether", "aether.exe", "psiphon-tunnel-core", "psiphon-tunnel-core.exe", "lyrebird", "lyrebird.exe"],
         outbound: "direct",
       });
     }
@@ -273,17 +278,46 @@ test("Aether args, paths and WARP timeout match the contract", () => {
     "--log-level",
     "info",
   ]);
+  const psiphonArgs = buildAetherArgs({
+    port: 19876,
+    configPath: "/tmp/mesh/aether/warp-masque.toml",
+    country: "DE",
+    psiphonBin: "/opt/aether/pt/psiphon-tunnel-core",
+  });
+  assert.equal(psiphonArgs.includes("--nat64"), false);
+  assert.equal(psiphonArgs[psiphonArgs.indexOf("--exit-loc") + 1], "DE");
+  assert.equal(psiphonArgs[psiphonArgs.indexOf("--handshake-via") + 1], "DE");
+  assert.equal(psiphonArgs[psiphonArgs.indexOf("--psiphon-bin") + 1], "/opt/aether/pt/psiphon-tunnel-core");
+  assert.equal(psiphonArgs[psiphonArgs.indexOf("--bind") + 1], "127.0.0.1:19876");
   const defaultArgs = buildAetherArgs({ port: 19876, configPath: "/tmp/mesh/aether/warp-masque.toml" });
   assert.equal(defaultArgs[defaultArgs.indexOf("--exit-loc") + 1], "NL");
   assert.equal(defaultArgs[defaultArgs.indexOf("--nat64") + 1], "NL");
   assert.equal(aetherDataDir("/tmp/mesh"), path.join("/tmp/mesh", "aether"));
   assert.equal(masqueConfigPath("/tmp/mesh"), path.join("/tmp/mesh", "aether", "warp-masque.toml"));
-  assert.equal(WARP_READY_TIMEOUT_MS, 60000);
+  assert.equal(WARP_READY_TIMEOUT_MS, 90000);
   assert.throws(() => buildAetherArgs({ port: 0, configPath: "x" }), /valid loopback SOCKS port/);
   assert.throws(
     () => buildAetherArgs({ port: 19876, configPath: "x", country: "DE" }),
-    /WARP exit country must be NL, GB, FI or US\./,
+    /Aether Psiphon helper is missing/,
   );
+  assert.throws(
+    () => buildAetherArgs({ port: 19876, configPath: "x", country: "IR" }),
+    /WARP exit country must be one of NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
+  );
+});
+
+test("WARP countries pick NAT64 or the Psiphon helper and find the helper binary", (t) => {
+  assert.equal(WARP_COUNTRIES.length, 26);
+  assert.equal(new Set(WARP_COUNTRIES).size, 26);
+  assert.equal(usesPsiphon("NL"), false);
+  assert.equal(usesPsiphon("DE"), true);
+  assert.equal(usesPsiphon("ID"), true);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-psiphon-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fake = path.join(dir, "psiphon-tunnel-core");
+  fs.writeFileSync(fake, "fake");
+  withEnv(t, "MESH_PSIPHON_PATH", fake);
+  assert.equal(findPsiphonBinary("/does/not/exist/aether"), fake);
 });
 
 test("parses colo from Aether logs and redacts captured tails", () => {
@@ -342,7 +376,7 @@ test("Aether exit logs for another country than the pick are ignored", () => {
 test("Engine start rejects an unsupported WARP exit country", async () => {
   const engine = new Engine({ dataDir: os.tmpdir() });
   await assert.rejects(
-    () => engine.start({ node: warpNode, settings: { warpCountry: "DE" } }),
-    /WARP exit country must be NL, GB, FI or US\./,
+    () => engine.start({ node: warpNode, settings: { warpCountry: "IR" } }),
+    /WARP exit country must be one of NL, GB, FI, US, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
   );
 });

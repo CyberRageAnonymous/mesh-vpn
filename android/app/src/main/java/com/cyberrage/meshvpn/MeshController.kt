@@ -322,7 +322,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         if (patch.has("warpCountry")) {
             val value = patch.opt("warpCountry")
             if (value !is String || !isWarpCountry(value)) {
-                throw MeshException("WARP exit country must be NL, GB, FI or US.")
+                throw MeshException(WARP_COUNTRY_ERROR)
             }
             next = next.copy(warpCountry = value)
         }

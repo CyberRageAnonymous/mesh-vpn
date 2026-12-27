@@ -12,7 +12,33 @@ export type ThemeSetting = "system" | "dark" | "light";
 // the full Liquid Glass blur, glow and motion back on.
 export type StyleSetting = "lite" | "glass";
 export type DnsSetting = "cloudflare" | "google";
-export type WarpCountry = "NL" | "GB" | "FI" | "US";
+export type WarpCountry =
+  | "NL"
+  | "GB"
+  | "FI"
+  | "US"
+  | "DE"
+  | "FR"
+  | "SE"
+  | "PL"
+  | "ES"
+  | "IT"
+  | "AT"
+  | "CH"
+  | "BE"
+  | "CZ"
+  | "DK"
+  | "NO"
+  | "RO"
+  | "IE"
+  | "LT"
+  | "RS"
+  | "CA"
+  | "AU"
+  | "SG"
+  | "JP"
+  | "IN"
+  | "ID";
 export type Platform = "android" | "linux" | "windows" | "macos" | "web";
 export type NodeKind = "vless" | "warp";
 

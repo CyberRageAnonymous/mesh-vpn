@@ -92,6 +92,7 @@ function desktopTarget(platform, arch) {
       binary: "aether",
       dest: path.join(ROOT, "resources", "bin", "aether"),
       licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      ptDest: path.join(ROOT, "resources", "bin", "pt"),
       kind: "elf",
     };
   }
@@ -101,6 +102,7 @@ function desktopTarget(platform, arch) {
       binary: "aether",
       dest: path.join(ROOT, "resources", "bin", "aether"),
       licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      ptDest: path.join(ROOT, "resources", "bin", "pt"),
       kind: "elf",
     };
   }
@@ -110,6 +112,7 @@ function desktopTarget(platform, arch) {
       binary: "aether",
       dest: path.join(ROOT, "resources", "bin", "aether"),
       licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      ptDest: path.join(ROOT, "resources", "bin", "pt"),
       kind: "macho",
     };
   }
@@ -119,6 +122,7 @@ function desktopTarget(platform, arch) {
       binary: "aether",
       dest: path.join(ROOT, "resources", "bin", "aether"),
       licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      ptDest: path.join(ROOT, "resources", "bin", "pt"),
       kind: "macho",
     };
   }
@@ -128,6 +132,7 @@ function desktopTarget(platform, arch) {
       binary: "aether.exe",
       dest: path.join(ROOT, "resources", "bin", "aether.exe"),
       licenses: path.join(ROOT, "resources", "bin", "aether-LICENSES"),
+      ptDest: path.join(ROOT, "resources", "bin", "pt"),
       kind: "pe",
     };
   }
@@ -136,13 +141,81 @@ function desktopTarget(platform, arch) {
 
 function androidTarget(abi) {
   const entry = ANDROID_ABIS[abi];
+  const libDir = path.join(ROOT, "android", "app", "src", "main", "jniLibs", abi);
   return {
     archive: entry.archive,
     binary: "aether",
-    dest: path.join(ROOT, "android", "app", "src", "main", "jniLibs", abi, "libaether.so"),
+    dest: path.join(libDir, "libaether.so"),
     licenses: path.join(ROOT, "android", "app", "src", "main", "assets", "aether", "LICENSES"),
+    helpers: [
+      { from: "psiphon-tunnel-core", to: path.join(libDir, "libpsiphon.so") },
+      { from: "lyrebird", to: path.join(libDir, "liblyrebird.so") },
+    ],
     kind: "elf",
   };
+}
+
+function findDir(dir, name) {
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    const stat = statSync(full);
+    if (stat.isDirectory()) {
+      if (entry === name) return full;
+      const found = findDir(full, name);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function helperFilesPresent(target) {
+  if (target.helpers) {
+    return target.helpers.every((item) => existsSync(item.to) && statSync(item.to).isFile());
+  }
+  if (!target.ptDest || !existsSync(target.ptDest)) return false;
+  const marker = path.join(path.dirname(target.ptDest), ".aether-pt-archive");
+  if (!existsSync(marker) || readFileSync(marker, "utf8").trim() !== target.archive) return false;
+  const files = readdirSync(target.ptDest);
+  const hasPsiphon = files.some((name) => name === "psiphon-tunnel-core" || name === "psiphon-tunnel-core.exe");
+  const hasLyrebird = files.some((name) => name === "lyrebird" || name === "lyrebird.exe");
+  return hasPsiphon && hasLyrebird;
+}
+
+function copyHelpers(extractDir, target) {
+  if (target.helpers) {
+    for (const item of target.helpers) {
+      const found = findBinary(extractDir, item.from);
+      if (!found) throw new Error(`Archive ${target.archive} did not contain pt/${item.from}`);
+      const bytes = readFileSync(found);
+      if (!validHeader(bytes, "elf")) {
+        throw new Error(`pt/${item.from} from ${target.archive} is not a recognised ELF binary.`);
+      }
+      mkdirSync(path.dirname(item.to), { recursive: true });
+      copyFileSync(found, item.to);
+      chmodSync(item.to, 0o755);
+      console.log(`[aether] installed ${path.relative(ROOT, item.to)}`);
+    }
+    return;
+  }
+  if (!target.ptDest) return;
+  const ptDir = findDir(extractDir, "pt");
+  if (!ptDir) throw new Error(`Archive ${target.archive} did not contain the pt/ folder`);
+  const names = readdirSync(ptDir);
+  const hasPsiphon = names.some((name) => name === "psiphon-tunnel-core" || name === "psiphon-tunnel-core.exe");
+  const hasLyrebird = names.some((name) => name === "lyrebird" || name === "lyrebird.exe");
+  if (!hasPsiphon || !hasLyrebird) {
+    throw new Error(`Archive ${target.archive} is missing the Psiphon helper binaries in pt/`);
+  }
+  rmSync(target.ptDest, { recursive: true, force: true });
+  mkdirSync(path.dirname(target.ptDest), { recursive: true });
+  cpSync(ptDir, target.ptDest, { recursive: true });
+  if (target.kind !== "pe") {
+    for (const name of readdirSync(target.ptDest)) {
+      chmodSync(path.join(target.ptDest, name), 0o755);
+    }
+  }
+  writeFileSync(path.join(path.dirname(target.ptDest), ".aether-pt-archive"), `${target.archive}\n`);
+  console.log(`[aether] helpers copied to ${path.relative(ROOT, target.ptDest)}`);
 }
 
 function findBinary(dir, name) {
@@ -290,11 +363,14 @@ async function fetchOne(target, { force, runnable, platform, arch }) {
         const check = spawnSync(target.dest, ["-v"], { encoding: "utf8", timeout: 10_000 });
         const output = `${check.stdout || ""}${check.stderr || ""}`;
         if (check.status === 0 && output.toLowerCase().includes("aether") && output.includes(VERSION)) {
-          console.log(`[aether] ${label} already reports ${VERSION}; skipping.`);
-          console.log(output.trim().split("\n").slice(0, 1).join("\n"));
-          return;
+          if (helperFilesPresent(target)) {
+            console.log(`[aether] ${label} already reports ${VERSION}; skipping.`);
+            console.log(output.trim().split("\n").slice(0, 1).join("\n"));
+            return;
+          }
+          console.log("[aether] Psiphon helpers are missing; reinstalling.");
         }
-      } else {
+      } else if (helperFilesPresent(target)) {
         console.log(`[aether] ${label} already present; skipping.`);
         return;
       }
@@ -336,6 +412,8 @@ async function fetchOne(target, { force, runnable, platform, arch }) {
     } else {
       console.warn(`[aether] warning: no LICENSES folder in ${target.archive}`);
     }
+
+    copyHelpers(extractDir, target);
 
     if (runnable) {
       const check = spawnSync(target.dest, ["-v"], { encoding: "utf8", timeout: 15_000 });
