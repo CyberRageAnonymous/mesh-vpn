@@ -299,7 +299,7 @@ class AppStore {
     try {
       this.save();
     } catch {
-      // Best effort on shutdown.
+      // Ignore save errors during shutdown.
     }
   }
 }

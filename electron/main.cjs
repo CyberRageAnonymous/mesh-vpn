@@ -239,7 +239,7 @@ function start() {
       session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
       session.defaultSession.setPermissionCheckHandler(() => false);
     } catch {
-      // Permission handlers are best-effort hardening.
+      // Not fatal if the permission API rejects this.
     }
 
     const dataDir = process.env.MESH_DATA_DIR || path.join(app.getPath("userData"));

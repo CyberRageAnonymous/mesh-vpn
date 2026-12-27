@@ -105,7 +105,7 @@ class MeshStore(context: Context) {
             out.fd.sync()
         }
         if (!tmp.renameTo(file)) {
-            // Some filesystems refuse rename over an existing file; fall back to a copy.
+            // Some filesystems won't rename over an existing file, so copy instead.
             file.writeText(text, Charsets.UTF_8)
             tmp.delete()
         }
@@ -181,8 +181,7 @@ class MeshStore(context: Context) {
             val uuid = obj.optString("uuid", "").trim()
             if (id.isEmpty()) continue
             if (kind == "warp") {
-                // I rebuild this one canonically in ensureBuiltinWarp, and
-                // warp legitimately has no uuid.
+                // Rebuilt canonically in ensureBuiltinWarp; warp has no uuid.
                 if (nodes.none { it.id == WARP_NODE_ID }) nodes.add(builtinWarpNode())
                 continue
             }

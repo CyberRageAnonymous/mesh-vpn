@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from "react";
 
-/* Glass switch used across Settings and Mesh. */
+/* Glass switch for Settings and Mesh. */
 export function Switch({
   checked,
   onChange,

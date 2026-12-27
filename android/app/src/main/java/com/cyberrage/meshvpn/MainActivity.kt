@@ -75,13 +75,12 @@ class MainActivity : Activity(), VpnConsentHost {
             evaluateJs = { js -> runOnMain { evaluateJavascriptSafe(js) } },
         )
 
-        // I install the bridge before loading so the page never sees a missing native object.
+        // Bridge goes in before the page loads, so window.MeshNative is already there.
         webView.addJavascriptInterface(meshHost, "MeshNative")
         meshHost.installEventSink()
 
-        // I load from a synthetic https origin and serve the APK assets myself.
-        // Vite emits ES modules, and a file:// page has a null origin that the
-        // WebView blocks before the app can even mount.
+        // Load from a fake https origin and serve assets from the APK. Vite emits
+        // ES modules, and a file:// page has a null origin the WebView blocks.
         webView.loadUrl(ASSET_BASE_URL + "index.html")
     }
 
@@ -89,7 +88,7 @@ class MainActivity : Activity(), VpnConsentHost {
         try {
             WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         } catch (_: Throwable) {
-            // I skip debug toggling if the flag isn't available for some reason.
+            // Skip debug toggle if the platform doesn't expose it.
         }
 
         val settings = view.settings
@@ -155,9 +154,9 @@ class MainActivity : Activity(), VpnConsentHost {
         }
     }
 
-    // The WebView's file:// origin cannot load ES modules. I answer requests
-    // for one fake https host straight from assets/www so scripts, fonts and
-    // the native bridge all behave like a normal secure page.
+    // WebView can't load ES modules from file://. Serve one fake https host
+    // straight from assets/www so scripts, fonts and the bridge act like a
+    // normal secure page.
     private fun serveAppAsset(request: WebResourceRequest): WebResourceResponse? {
         val uri = request.url ?: return null
         if (!isAssetUri(uri)) return null
@@ -299,7 +298,7 @@ class MainActivity : Activity(), VpnConsentHost {
             try {
                 startActivity(Intent(Intent.ACTION_VIEW, uri))
             } catch (_: Throwable) {
-                // I ignore bad external links instead of crashing the activity.
+                // Ignore bad external links.
             }
             return true
         }
@@ -312,7 +311,7 @@ class MainActivity : Activity(), VpnConsentHost {
             try {
                 webView.evaluateJavascript(script, null)
             } catch (_: Throwable) {
-                // I swallow JS evaluation errors so a late callback can't take down the app.
+                // JS can fail if a callback lands late; don't crash the app.
             }
         } else {
             try {
@@ -336,7 +335,7 @@ class MainActivity : Activity(), VpnConsentHost {
             webView.goBack()
             return
         }
-        // I move the task back instead of killing the tunnel UI abruptly.
+        // Move task to back instead of abruptly killing the tunnel UI.
         moveTaskToBack(true)
     }
 

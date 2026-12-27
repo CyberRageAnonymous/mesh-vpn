@@ -10,9 +10,9 @@ import type {
 } from "./types";
 import { WARP_COUNTRIES, WARP_COUNTRY_ERROR, countryFromColo } from "./countries";
 
-// Fake host for browser preview (Vite dev / screenshots). Same JSON-RPC
-// shape as the real Electron/Android hosts; only used when window.MeshHost
-// is missing, so a real host never shows fake nodes.
+// Fake host for browser preview (Vite dev / screenshots). Same JSON-RPC shape
+// as Electron and Android; only used when window.MeshHost is missing, so real
+// builds never show fake nodes.
 
 type Emit = (event: unknown) => void;
 type RpcResponse = { ok: true; result: unknown } | { ok: false; error: string };

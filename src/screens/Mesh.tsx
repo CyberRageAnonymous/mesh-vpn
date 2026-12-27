@@ -148,9 +148,8 @@ function WarpCard({
   onSelect: () => void;
   onPickCountry: (code: WarpCountry) => void;
 }) {
-  // I keep WARP separate from my relays. It is built in, so I never
-  // health-probe it or offer to remove it. While it is live the tunnel probe
-  // pings it and reports the exit country like any other node.
+  // WARP stays separate from relays. It's built in, so no health probe and no
+  // remove option. The tunnel probe still pings it and reports its exit when live.
   const statusText = live
     ? pingMs != null
       ? `Connected · ${formatPing(pingMs)}`

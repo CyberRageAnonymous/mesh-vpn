@@ -1,5 +1,5 @@
-// I time a tiny HTTPS trace request through WARP's local SOCKS port. The
-// round trip is the ping, and loc/colo in the body say where traffic exits.
+// Sends a Cloudflare trace request through a SOCKS port. Round trip is
+// the ping; loc/colo in the body say where traffic exits.
 
 const net = require("node:net");
 const tls = require("node:tls");
@@ -13,8 +13,8 @@ function field(text, name) {
   return match ? match[1] : null;
 }
 
-// loc and colo each work alone. loc=XX can still leave a good colo and the
-// other way round; only when both are missing do I return null.
+// loc and colo each work alone. loc=XX can still leave a good colo, and the
+// other way around; return null only when both are missing.
 function parseTrace(text) {
   const body = String(text ?? "");
   const rawLoc = field(body, "loc");

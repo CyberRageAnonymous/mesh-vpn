@@ -63,7 +63,7 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
     throw new VlessParseError("header too short");
   }
   if (data.byteLength > MAX_HEADER_SIZE) {
-    // I only check the buffer I got. Callers should cap reads too; a valid
+    // Only checks the buffer it got. Callers should cap reads too; a valid
     // header is always much smaller than this.
   }
 

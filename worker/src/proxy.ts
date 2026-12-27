@@ -61,7 +61,7 @@ async function pumpRemoteToWebSocket(
 
     if (!headerSent) {
       // Remote closed before sending data; still send the response header so the client
-      // can complete the handshake cleanly.
+      // can finish the handshake.
       ws.send(makeVlessResponseHeader());
     }
   } finally {

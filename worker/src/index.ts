@@ -74,8 +74,7 @@ export default {
       return landingPage();
     }
 
-    // Anything else: landing page keeps the surface harmless.
-    // A plain 404 is also fine; landing is nicer.
+    // Everything else gets the landing page. A plain 404 would also work.
     if (method === "GET") {
       return landingPage();
     }

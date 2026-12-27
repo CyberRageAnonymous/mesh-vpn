@@ -1,5 +1,5 @@
-// Small formatting helpers. Everything the UI shows goes through here so
-// numbers stay tabular and readable in both themes.
+// Display formatting for numbers, time and names. Keeps numbers tabular in
+// both themes.
 
 const units = ["B", "KB", "MB", "GB", "TB"];
 

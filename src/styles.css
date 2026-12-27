@@ -1,9 +1,7 @@
-/* Mesh VPN — UI v2.
-   One stylesheet for Electron, Android WebView and browser preview.
-   Dark is the default; light is pearl/ice. Theme and style both come
-   from state.settings. Lite is flat solid surfaces with no blur, glow or
-   motion. Glass (html[data-style="glass"]) keeps the old layered look:
-   frosted panes, gradient rim, specular sheen and a soft drop shadow. */
+/* Mesh VPN UI. Shared by Electron, Android WebView and browser preview.
+   Theme comes from state.settings; dark is default, light is the pale one.
+   Lite is solid flat surfaces with no blur/glow/motion. Glass keeps the
+   blur, rim highlight, sheen and shadows (html[data-style="glass"]). */
 
 /* ---------- tokens ---------- */
 
@@ -17,7 +15,7 @@
   --ink-3: rgba(234, 243, 255, 0.72);
   --ink-4: rgba(228, 240, 255, 0.40);
 
-  /* panes: white light catch on top, deep blue glass body underneath */
+  /* glass pane: white highlight on top, blue body underneath */
   --glass-hi: linear-gradient(135deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.06) 28%, rgba(255, 255, 255, 0) 50%, rgba(255, 255, 255, 0.04) 72%, rgba(255, 255, 255, 0.18));
   --glass-body: linear-gradient(155deg, rgba(13, 20, 52, 0.56), rgba(6, 10, 30, 0.44) 52%, rgba(12, 18, 48, 0.52));
   --glass-hi-soft: linear-gradient(150deg, rgba(255, 255, 255, 0.24), rgba(255, 255, 255, 0.06) 38%, rgba(255, 255, 255, 0.02) 64%, rgba(255, 255, 255, 0.14));
@@ -32,7 +30,7 @@
   --divider: rgba(255, 255, 255, 0.11);
   --input-bg: rgba(255, 255, 255, 0.08);
 
-  /* cool light catches the top-left rim, warm light the bottom-right */
+  /* cool rim top-left, warm rim bottom-right */
   --rim: linear-gradient(140deg, rgba(206, 242, 255, 0.9), rgba(255, 255, 255, 0.22) 18%, rgba(255, 255, 255, 0.05) 42%, rgba(255, 255, 255, 0.08) 60%, rgba(255, 236, 214, 0.24) 82%, rgba(255, 222, 196, 0.78));
   --specular:
     radial-gradient(125% 92% at 16% -10%, rgba(255, 255, 255, 0.34), transparent 48%),
@@ -242,7 +240,7 @@ button:disabled {
   -webkit-app-region: drag;
 }
 
-/* ---------- quiet backdrop ---------- */
+/* ---------- backdrop ---------- */
 
 .aurora {
   position: fixed;
@@ -258,7 +256,7 @@ button:disabled {
   background: linear-gradient(180deg, var(--scrim-top) 0%, transparent 28%, transparent 76%, var(--scrim-bottom) 100%);
 }
 
-/* Soft radial washes instead of blurred blobs; one slow transform-only drift. */
+/* Radial washes, one slow transform-only drift. */
 .aurora-wash {
   position: absolute;
   pointer-events: none;
@@ -342,7 +340,7 @@ html[data-theme="light"] .wash-2 {
   backdrop-filter: blur(14px) saturate(140%);
 }
 
-/* Bright refractive rim: a masked gradient ring sitting on the pane edge. */
+/* Masked gradient ring for the glass edge. */
 .glass::before,
 .tabbar::before,
 .sheet::before,
@@ -371,7 +369,7 @@ html[data-theme="light"] .wash-2 {
   z-index: 3;
 }
 
-/* Curved specular sheen, parked above the glass tint and below the content. */
+/* Specular highlight layer above the tint, below content. */
 .glass::after,
 .tabbar::after,
 .sheet::after,
@@ -752,7 +750,7 @@ html[data-theme="light"] .orb-wrap.is-live .orb-glow {
   background: radial-gradient(circle at 50% 46%, rgba(104, 174, 210, 0.40), rgba(118, 166, 178, 0.18) 48%, transparent 76%);
 }
 
-/* One quiet ring while live instead of expanding ripples. */
+/* Single static ring while live, no expanding ripples. */
 .ripple {
   position: absolute;
   inset: 2px;
@@ -2438,9 +2436,9 @@ html[data-theme="light"] .splash-pulse {
   margin-top: 10px;
 }
 
-/* ---------- Lite visual style (default) ----------
-   Flat, calm surfaces. No blur, rim gradients, specular sheen, glow,
-   decorative motion or hover spring. Only the loading spinner still turns. */
+/* ---------- Lite style (default) ----------
+   Flat surfaces: no blur, rim, sheen, glow, decorative motion or hover
+   spring. Only the spinner still turns. */
 
 html[data-style="lite"] {
   --bg: #0b1120;
@@ -2523,12 +2521,12 @@ html[data-style="lite"] *::after {
   transition: none;
 }
 
-/* Keep the functional progress spinner. */
+/* Keep the spinner. */
 html[data-style="lite"] .spin {
   animation: spin 0.9s linear infinite;
 }
 
-/* Drop the refractive rim, specular sheen and glossy overlays. */
+/* Hide rim, sheen and overlay layers. */
 html[data-style="lite"] :is(.glass, .tabbar, .sheet, .btn-glass, .btn-primary, .icon-btn, .toast, .orb-btn, .status-pill, .ping-badge, .chip, .mini-btn, .path-orb, .seg-pill, .sheen, .setting-icon, .node-orb)::before,
 html[data-style="lite"] :is(.glass, .tabbar, .sheet, .btn-glass, .btn-primary, .icon-btn, .toast, .orb-btn, .status-pill, .ping-badge, .chip, .mini-btn, .path-orb, .seg-pill, .sheen, .setting-icon, .node-orb)::after {
   display: none;
@@ -2548,7 +2546,7 @@ html[data-style="lite"] .flow-dot {
   display: none;
 }
 
-/* Solid tinted surfaces and crisp borders. */
+/* Solid surfaces and borders. */
 html[data-style="lite"] .glass,
 html[data-style="lite"] .tabbar,
 html[data-style="lite"] .sheet,
@@ -2617,7 +2615,7 @@ html[data-style="lite"] .flag-badge {
   border-radius: 6px;
 }
 
-/* No text shadows, drop shadows or heading glow. */
+/* No shadows or glow. */
 html[data-style="lite"] .brand-name,
 html[data-style="lite"] .brand-sub,
 html[data-style="lite"] .orb-helper,
@@ -2638,7 +2636,7 @@ html[data-style="lite"] .brand-accent {
   -webkit-text-fill-color: currentColor;
 }
 
-/* Flat accents, buttons and switches. */
+/* Flat accents and buttons. */
 html[data-style="lite"] .btn-primary,
 html[data-style="lite"] .switch.is-on,
 html[data-style="lite"] .smart-icon,
@@ -2842,7 +2840,7 @@ html[data-style="lite"][data-theme="light"] .setting-row.pressable:active {
   }
 }
 
-/* very small screens: keep the orb and stats comfortable */
+/* Narrow screens (<= 360px) */
 @media (max-width: 360px) {
   .orb-wrap { width: 204px; height: 204px; }
   .orb-btn { width: 162px; height: 162px; }

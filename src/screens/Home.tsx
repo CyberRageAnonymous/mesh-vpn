@@ -113,7 +113,7 @@ export function HomeScreen({
 
   return (
     <div className="page">
-      {/* Brand row. The empty right side is on purpose — native window
+      {/* Brand row. The empty right side is on purpose: native window
           controls live there on desktop. */}
       <header className="top-row rise" style={{ "--d": 0 } as CSSProperties}>
         <div className="brand-cluster">
@@ -205,8 +205,8 @@ export function HomeScreen({
         </button>
       )}
 
-      {/* Exit country is always here, even with no relays. The flag shows
-          where my traffic leaves the network. */}
+      {/* Exit country is always shown, even with no relays. The flag marks
+          where traffic leaves the network. */}
       <section
         className={`glass country-card rise${connected ? "" : " is-off"}`}
         style={{ "--d": 3 } as CSSProperties}

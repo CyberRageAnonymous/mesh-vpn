@@ -1,8 +1,6 @@
 # Mesh VPN Worker
 
-This is the Cloudflare Worker relay for Mesh VPN.
-
-It handles:
+This is my Cloudflare Worker relay for Mesh VPN. It handles:
 
 - `GET /health` for app health checks
 - `GET /sub?token=...` for base64 VLESS subscription output

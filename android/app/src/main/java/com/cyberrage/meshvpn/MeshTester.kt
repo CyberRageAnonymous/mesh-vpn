@@ -146,7 +146,7 @@ fun probeNodesIncrementally(
                 null
             }
             if (health == null) {
-                // Keep waiting for slow sockets unless the thread was interrupted and the queue is empty.
+                // Poll timed out. Stop if interrupted, otherwise keep waiting.
                 if (Thread.currentThread().isInterrupted) break
                 continue
             }
@@ -156,7 +156,7 @@ fun probeNodesIncrementally(
     } finally {
         pool.shutdown()
     }
-    // Anything still missing after an interrupt gets a clear offline entry.
+    // Any node left without a result gets an offline entry.
     for (node in nodes) {
         if (!results.containsKey(node.id)) {
             val health = offline(node.id, "Health check failed.")

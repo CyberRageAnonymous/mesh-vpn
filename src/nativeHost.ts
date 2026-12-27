@@ -1,7 +1,5 @@
-// I install this shim before anything else loads, so that when Android
-// hands me window.MeshNative I can present it as the window.MeshHost
-// that bridge.ts expects. That way I don't have to race the page load
-// with addJavascriptInterface for MeshHost itself.
+// Installed before anything else loads. Wraps Android's window.MeshNative as
+// window.MeshHost, so I don't have to race page load with addJavascriptInterface.
 
 declare global {
   interface Window {

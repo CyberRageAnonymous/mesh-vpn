@@ -1,9 +1,7 @@
-// Aether WARP CLI helper. The pinned v2.5.0 binary speaks MASQUE to Cloudflare
-// WARP and exposes a local SOCKS5 listener that sing-box routes through.
-// I run it in gool mode (WireGuard inside MASQUE) so the exit address lands
-// outside Iran. gool's own NAT64 only lands in NL, GB, FI and US; for the
-// other countries I let Aether's bundled Psiphon helper do the HTTP/3
-// handshake from that country, then move the connection to this line.
+// Aether WARP wrapper. v2.5.0 speaks MASQUE to Cloudflare and exposes a local
+// SOCKS5 port for sing-box. gool mode (WireGuard inside MASQUE) gets traffic
+// out of Iran. NAT64 works for NL, GB, FI and US; everywhere else I use the
+// bundled Psiphon helper for the HTTP/3 handshake, then traffic goes direct.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -14,7 +12,7 @@ const AETHER_EXIT_RE = /\bgool exit:\s*[^,\s]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\
 const MISSING_ERROR = "Aether WARP engine is missing. Reinstall Mesh VPN or add a relay.";
 const PSIPHON_MISSING_ERROR = "Aether Psiphon helper is missing. Reinstall Mesh VPN or use NL, GB, FI or US.";
 const NAT64_COUNTRIES = Object.freeze(["NL", "GB", "FI", "US"]);
-// Countries I tested from Iran through the Psiphon handshake helper.
+// Tested from Iran with the Psiphon handshake helper.
 const PSIPHON_COUNTRIES = Object.freeze([
   "DE", "FR", "SE", "PL", "ES", "IT", "AT", "CH", "BE", "CZ", "DK", "NO",
   "RO", "IE", "LT", "RS", "CA", "AU", "SG", "JP", "IN", "ID",
@@ -85,9 +83,9 @@ function buildAetherArgs({ port, configPath, country, psiphonBin } = {}) {
   if (!configPath) throw new Error("Aether needs a MASQUE config path.");
   const exitCountry = country ?? DEFAULT_WARP_COUNTRY;
   if (!isWarpCountry(exitCountry)) throw new Error(WARP_COUNTRY_ERROR);
-  // --exit-loc makes Aether verify the real exit country. NAT64 exits pin
-  // --nat64 to the same country; the rest use the bundled Psiphon helper for
-  // an HTTP/3 handshake there, then carry traffic direct from this line.
+  // --exit-loc checks the real exit country. NAT64 countries pin --nat64 to
+  // the same pick; the rest handshake through the bundled Psiphon helper in
+  // that country, then traffic goes direct.
   const args = [
     "--gool",
     "--turbo",

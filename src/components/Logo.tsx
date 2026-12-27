@@ -1,7 +1,7 @@
 import logoUrl from "../../resources/brand/icon-ui.png";
 
-// The Mesh icon: the gold M orb mark, cropped with transparent squircle
-// corners so it sits on glass without a square sticker behind it.
+// Mesh icon: gold M orb mark with transparent squircle corners, so there's no
+// square background on glass.
 export function LogoMark({
   size = 44,
   className = "",

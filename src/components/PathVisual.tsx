@@ -2,8 +2,8 @@ import { Globe, Smartphone, Waypoints } from "lucide-react";
 import type { MeshState } from "../types";
 import { formatBytes, formatUptime, platformLabel } from "../format";
 
-/* "Your path": device → relay → open web. The dots only flow while the
-   tunnel is live; otherwise the links stay quiet and dashed. */
+/* "Your path": device -> relay -> open web. Dots flow only while the tunnel
+   is live; otherwise the links are static and dashed. */
 export function PathVisual({ state, now }: { state: MeshState; now: number }) {
   const isLive = state.status === "connected";
   const liveId = state.traffic.activeNodeId ?? state.activeNodeId;

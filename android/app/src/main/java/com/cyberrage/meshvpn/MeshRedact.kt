@@ -1,7 +1,7 @@
 package com.cyberrage.meshvpn
 
-// Log redaction mirrored from the desktop shell. UUIDs, subscription URLs,
-// share links and tokens never reach the log pane or a toast.
+// Log redaction copied from desktop. UUIDs, subscription URLs, share links and
+// tokens never reach logs or toasts.
 
 private val UUID_RE = Regex(
     """\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b""",

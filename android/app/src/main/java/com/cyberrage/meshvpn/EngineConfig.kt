@@ -5,8 +5,8 @@ import org.json.JSONObject
 import java.net.InetAddress
 import java.net.ServerSocket
 
-// The two engine configs: Xray JSON (VLESS + WS + TLS outbound and a local
-// SOCKS5 inbound) plus the hev-socks5-tunnel YAML that feeds TUN packets to it.
+// Builds the two engine configs: Xray JSON (VLESS + WS + TLS outbound, local
+// SOCKS5 inbound) and the hev-socks5-tunnel YAML that feeds TUN packets to it.
 
 const val TUN_IPV4_ADDRESS = "172.19.0.1"
 const val TUN_IPV4_PREFIX = 30
@@ -77,9 +77,8 @@ fun buildXrayConfig(
         .put("settings", JSONObject().put("auth", "noauth").put("udp", true))
     root.put("inbounds", JSONArray().put(socksInbound))
 
-    // WARP goes through the local Aether SOCKS listener instead of a relay.
-    // I keep dns, stats and routing the same so traffic accounting on the
-    // "proxy" tag works either way.
+    // WARP uses Aether's local SOCKS port instead of a relay. DNS, stats and
+    // routing stay the same so "proxy" traffic accounting works either way.
     val useUpstream = node.kind == "warp" || upstreamSocksPort != null
     val proxyOutbound = if (useUpstream) {
         val upstreamPort = upstreamSocksPort ?: 1080

@@ -9,7 +9,7 @@ export type ConnectionStatus =
   | "error";
 export type ThemeSetting = "system" | "dark" | "light";
 // "lite" is the flat, cheap-to-paint default for weaker phones; "glass" turns
-// the full Liquid Glass blur, glow and motion back on.
+// blur, glow and motion back on.
 export type StyleSetting = "lite" | "glass";
 export type DnsSetting = "cloudflare" | "google";
 export type WarpCountry =

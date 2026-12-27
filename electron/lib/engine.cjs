@@ -1,5 +1,5 @@
-// Runs sing-box 1.14.11 and the Aether WARP process. One tunnel at a time;
-// traffic totals come from sing-box's Clash API.
+// Starts sing-box 1.14.11 and Aether. One tunnel at a time; traffic totals come
+// from sing-box's Clash API.
 
 const { spawn, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
@@ -89,10 +89,9 @@ async function stopChild(child) {
   }
 }
 
-// sing-box 1.14 dropped the old DNS format and wants a domain resolver. I
-// resolve VLESS through local DNS so it does not try to reach its own edge
-// through itself. WARP points the proxy outbound at Aether's local SOCKS5
-// listener instead.
+// sing-box 1.14 wants a domain resolver for the new DNS format. VLESS hostnames
+// resolve through local DNS so a relay never tries to reach itself; WARP points
+// the proxy outbound at Aether's local SOCKS5 port instead.
 function buildConfig(node, settings = {}, options = {}) {
   const proxyOnly = options.proxyOnly ?? proxyOnlyMode();
   const proxyPort = Number(options.proxyPort ?? process.env.MESH_PROXY_PORT ?? 7890);
@@ -152,8 +151,8 @@ function buildConfig(node, settings = {}, options = {}) {
           stack: "mixed",
         },
       ];
-  // In TUN mode I add a hidden loopback mixed inbound for the trace probe,
-  // so ping and country are measured through the same route as user traffic.
+  // Hidden loopback mixed inbound for the trace probe in TUN mode, so ping and
+  // exit country are measured through the same route as real traffic.
   if (!proxyOnly && probeReady) {
     inbounds.push({ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: probePort });
   }
@@ -387,15 +386,14 @@ class Engine {
       }
       // Aether binds its SOCKS port early, before the MASQUE tunnel is up, so
       // a TCP connect lies. I wait for its "socks5 server listening" log line
-      // instead, which only shows once the exit is actually ready.
+      // instead, which only fires once the exit is ready.
       if (warp && !socksReady) socksReady = this.aetherListening;
       if (coreReady && socksReady) break;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
 
     if (!coreReady || !socksReady) {
-      // Read the tail before stop() clears the buffers. Otherwise the error
-      // has no clue why the engine failed to come up.
+      // Read the tail before stop() clears it, so the error says why startup failed.
       const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 350);
       await this.stop();
       if (aetherExited || aetherSpawnError) {
@@ -457,7 +455,7 @@ class Engine {
       this.aetherLogBuffer = aetherLogTail(`${this.aetherLogBuffer}\n${line}`, 4000);
       if (/socks5 server listening/i.test(line)) this.aetherListening = true;
       const exit = parseAetherExit(line);
-      // Ignore a rejected exit attempt for a different country than the pick.
+      // Drop exit log lines for a rejected country.
       const wrongCountry = Boolean(exit?.country && this.exitCountry && exit.country !== this.exitCountry);
       if (exit && !this.stopping && !wrongCountry) {
         const coloChanged = Boolean(exit.colo) && exit.colo !== this.colo;
@@ -525,7 +523,7 @@ class Engine {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    try { await this.stop(); } catch { /* best effort */ }
+    try { await this.stop(); } catch { /* ignore stop errors */ }
     this.onUnexpectedExit({ message, tail: detail });
   }
 
@@ -570,8 +568,8 @@ class Engine {
     this.country = null;
     this.aetherPort = null;
     this.probePort = null;
-    // I delete only the generated sing-box config. The three warp-masque*.toml
-    // files stay so Aether keeps its WARP identities and cached gateway.
+    // Only remove the generated sing-box config. The warp-masque*.toml files
+    // stay so Aether keeps its identities and cached gateway.
     if (this.configPath) {
       fs.rmSync(this.configPath, { force: true });
       this.configPath = null;

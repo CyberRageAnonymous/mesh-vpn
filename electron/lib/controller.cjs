@@ -1,4 +1,5 @@
-// Glues the store, relays, health tester and engine together. All RPCs are here.
+// Controller: wires the store, relays, health tester and engine together. All
+// RPCs from the UI land here.
 
 const { Engine } = require("./engine.cjs");
 const nodesLib = require("./nodes.cjs");
@@ -122,7 +123,7 @@ class MeshController {
     }
   }
 
-  // ---- small helpers -----------------------------------------------------
+  // ---- helpers -----------------------------------------------------------
 
   snapshot() {
     const state = this.store.state;
@@ -238,13 +239,13 @@ class MeshController {
     try {
       await this.engine.stop();
     } catch {
-      // Stopping an already-dead core is fine.
+      // Core may already be gone.
     }
     this.engineReady = false;
     this.store.state.engine.ready = false;
   }
 
-  // ---- RPC surface -------------------------------------------------------
+  // ---- RPC ---------------------------------------------------------------
 
   async handle(method, params = {}) {
     const safeParams = params && typeof params === "object" ? params : {};
@@ -388,8 +389,8 @@ class MeshController {
     const existing = state.subscriptions.find((sub) => sub.id === subId) || null;
     try {
       const decoded = await this.fetchSubscription(url);
-      // mergeSubscription updates subscriptions, nodes and health in place.
-      // Manual and builtin relays stay; only this subscription's nodes change.
+      // Updates subs, nodes and health in place. Manual and builtin relays stay
+      // put; only this subscription's nodes change.
       const { sub, fresh } = nodesLib.mergeSubscription(this.store, url, decoded.nodes, name);
       for (const node of fresh) this._ensureHealth(node.id);
       sub.error = null;
@@ -643,13 +644,13 @@ class MeshController {
         const probe = await this.socksProbe(this.engine.probePort, { timeoutMs: 6000 });
         if (probe) {
           if (!expectedCountry || probe.country === expectedCountry) return { probe, mismatchSeen: false, country: null };
-          // A probe that exits in another country is not a working WARP tunnel
-          // for this pick, so I count it as a mismatch and keep trying.
+          // Wrong-country exit doesn't count as a working WARP tunnel for this pick.
+          // Keep trying.
           mismatchSeen = true;
           actualCountry = probe.country || actualCountry;
         }
       } catch {
-        // I retry while the tunnel is still settling.
+        // Tunnel is still settling; try again.
       }
       if (this.verifyDelayMs > 0 && attempt < this.verifyAttempts - 1) {
         await new Promise((resolve) => setTimeout(resolve, this.verifyDelayMs));
@@ -758,8 +759,8 @@ class MeshController {
     state.traffic.country = probe.country
       || (node.kind === "warp" && this.engine.country === expectedCountry ? this.engine.country : null)
       || null;
-    // Aether may have logged its exit location while I was still connecting;
-    // the engine keeps the latest one for cases like that.
+    // Aether may log the exit while connect is still running. The engine keeps
+    // the latest value for that case.
     state.traffic.colo = node.kind === "warp"
       ? (this.engine.colo || probe.colo || null)
       : (state.health[node.id]?.colo || probe.colo || null);
@@ -854,8 +855,8 @@ class MeshController {
   _handleEngineExit(info = {}) {
     const state = this.store.state;
     this.tunnelProbeFailures = 0;
-    // verifyTunnel handles failures while connecting. Reacting here too could
-    // start a failover that the connect path overwrites.
+    // verifyTunnel already handles failures while connecting. Don't start a
+    // failover here too, or the connect path overwrites it.
     if (state.status !== "connected") {
       if (state.status !== "connecting") {
         this.engineReady = false;
@@ -954,7 +955,7 @@ class MeshController {
     try {
       await this._testAll();
     } catch {
-      // Health results already show failures, so I pick from what answered.
+      // Tester already recorded failures. Pick from whatever answered.
     }
 
     let next = this._fastestOnline(failedId);
@@ -1089,7 +1090,7 @@ class MeshController {
         }
         this._log("warn", "Aether WARP stopped passing traffic.");
         await this._safeStopEngine();
-        // I leave status "connected" so the drop path handles failover.
+        // Keep status "connected" so the drop path handles failover.
         await this._handleEngineExit({ message: "Aether WARP stopped passing traffic." });
         return;
       }
@@ -1212,10 +1213,9 @@ class MeshController {
     try {
       await this.engine.stop();
     } catch {
-      // Best effort.
+      // Engine already gone.
     }
-    // A closed app is never still connected, so I save a clean disconnected
-    // snapshot instead of leaving "connected" on disk.
+    // App is closing, so never leave "connected" on disk.
     const state = this.store.state;
     state.status = "disconnected";
     state.traffic.status = "disconnected";

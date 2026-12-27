@@ -1,8 +1,8 @@
 import { Globe2 } from "lucide-react";
 import { isCountryCode } from "../countries";
 
-// Small offline flag badge. The sprite comes from flag-icons (MIT) and
-// never hits the network; unknown codes fall back to a globe icon.
+// Offline flag badge. Sprite from flag-icons (MIT), never hits the network;
+// unknown codes fall back to a globe icon.
 export function Flag({
   code,
   size = 20,

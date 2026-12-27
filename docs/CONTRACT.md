@@ -1,4 +1,4 @@
-# Mesh VPN — internal build contract
+# Mesh VPN internal build contract
 
 Notes I keep in sync across the UI, Electron, Android and Worker. If I rename
 something, update all four.
@@ -18,8 +18,8 @@ something, update all four.
 Both native hosts expose `window.MeshHost.postMessage(jsonString)` before the page loads
 and call two globals that the UI installs:
 
-- `window.__meshResolve(id, responseJson)` — resolves one RPC call.
-- `window.__meshEvent(eventJson)` — pushes an event.
+- `window.__meshResolve(id, responseJson)` resolves one RPC call.
+- `window.__meshEvent(eventJson)` pushes an event.
 
 RPC request: `{ "id": "1", "method": "connect", "params": { ... } }`.
 
@@ -62,7 +62,7 @@ type ConnectionStatus = "disconnected" | "connecting" | "connected" | "disconnec
 type ThemeSetting = "system" | "dark" | "light";
 type StyleSetting = "lite" | "glass";
 type DnsSetting = "cloudflare" | "google";
-type WarpCountry = "NL" | "GB" | "FI" | "US";
+type WarpCountry = "NL" | "GB" | "FI" | "US" | "DE" | "FR" | "SE" | "PL" | "ES" | "IT" | "AT" | "CH" | "BE" | "CZ" | "DK" | "NO" | "RO" | "IE" | "LT" | "RS" | "CA" | "AU" | "SG" | "JP" | "IN" | "ID";
 
 type EngineKind = "vless" | "warp";
 
@@ -148,7 +148,7 @@ interface MeshState {
 }
 ```
 
-Manual node input: `{ name, address, port, uuid, path, host?, sni? }` — missing host/sni
+Manual node input: `{ name, address, port, uuid, path, host?, sni? }`. Missing host/sni
 default to `address`; missing path defaults to `/mesh`; port defaults to `443`.
 
 Settings validation on both hosts: `theme` is `system | dark | light` (default `system`),
@@ -200,8 +200,8 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   Cloudflare WARP. Plain MASQUE/WARP from Iran exits in Iran because WARP tags the session
   with the country of the address that opened it, so gool reaches a foreign exit in one of
   two ways. NL, GB, FI and US dial their WireGuard hop through a matching public NAT64
-  (`--nat64 <CC>`). The other 22 — DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE,
-  LT, RS, CA, AU, SG, JP, IN and ID — use the bundled Psiphon helper for the HTTP/3
+  (`--nat64 <CC>`). The other 22 (DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE,
+  LT, RS, CA, AU, SG, JP, IN and ID) use the bundled Psiphon helper for the HTTP/3
   handshake from that country (`--handshake-via <CC>`), then carry traffic direct. All 26
   were tested from Iran and exited in the picked country.
 - Hosts run Aether as a local SOCKS5-only upstream, then route the existing tunnel core
@@ -272,7 +272,7 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   treated like an engine-start failure (no failover; keep the selected node).
 - Desktop engines expose `probePort`: in TUN mode a hidden loopback mixed inbound on a
   free port, in proxy-only mode the existing mixed inbound port. Packaging/old fake
-  engines without `probePort` fail verification cleanly.
+  engines without `probePort` just fail verification.
 
 ## Relay behavior (both hosts)
 
@@ -352,7 +352,7 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 - `GET /sub?token=<SUB_TOKEN>` → base64 VLESS links (one per user UUID). `401` on bad token.
 - `GET /ws` with WebSocket upgrade → VLESS + WS + TLS proxy. First binary message is the
   VLESS request header. VLESS UUIDs allowed from secret `UUIDS` (comma separated) or `UUID`.
-  TCP only; unsupported commands close the socket cleanly. The first validation failure
+  TCP only; unsupported commands close the socket. The first validation failure
   closes with code 1008. Unknown UUIDs never open a remote socket.
 - Non-upgrade request to `/ws` or any other path → the landing page or 404, never a proxy.
 

@@ -6,8 +6,7 @@ import org.json.JSONObject
 // User-facing failure: the message is safe to show as-is.
 class MeshException(message: String) : Exception(message)
 
-// State data classes kept out of the controller so JSON serialization is
-// all in one file.
+// State data classes live here so JSON serialization is all in one file.
 
 data class MeshNode(
     val id: String,
@@ -43,12 +42,12 @@ data class MeshNode(
     }
 }
 
-// The built-in free WARP entry. I always keep this first and never let it
-// come from a link, a subscription or the manual form.
+// Built-in free WARP entry. Always first; never comes from a link, a
+// subscription or the manual form.
 const val WARP_NODE_ID = "aether-warp"
 
 val NAT64_WARP_COUNTRIES = listOf("NL", "GB", "FI", "US")
-// Countries tested from Iran through Aether's Psiphon handshake helper.
+// Tested from Iran with Aether's Psiphon handshake helper.
 val PSIPHON_WARP_COUNTRIES = listOf(
     "DE", "FR", "SE", "PL", "ES", "IT", "AT", "CH", "BE", "CZ", "DK", "NO",
     "RO", "IE", "LT", "RS", "CA", "AU", "SG", "JP", "IN", "ID",

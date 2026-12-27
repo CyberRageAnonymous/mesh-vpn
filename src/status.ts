@@ -18,7 +18,7 @@ export function connectionMeta(status: ConnectionStatus): { label: string; tone:
 }
 
 // Fastest live relay only. The built-in WARP node has no health entry and
-// never wins this race — a missing kind counts as a normal relay.
+// never wins this race; a missing kind counts as a normal relay.
 export function fastestOnlineNodeId(state: {
   nodes: { id: string; kind?: string }[];
   health: Record<string, { status: string; latencyMs: number | null }>;

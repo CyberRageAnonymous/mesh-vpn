@@ -9,8 +9,8 @@ import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
-// VLESS link parsing, manual entry and subscription import. I ported the
-// desktop rules one-for-one so both hosts produce the same relay ids.
+// VLESS link parsing, manual entry and subscription import. Same rules as
+// desktop, so both hosts produce the same relay ids.
 
 const val USER_AGENT = "MeshVPN/0.1.0"
 private const val MAX_SUB_BYTES = 2 * 1024 * 1024

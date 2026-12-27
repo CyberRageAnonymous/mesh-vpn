@@ -20,13 +20,13 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-// The tiny hook MainActivity implements so I can ask Android for VPN consent.
+// MainActivity implements this so the controller can ask Android for VPN consent.
 interface VpnConsentHost {
     fun requestVpnConsent(): CompletableFuture<Boolean>
 }
 
-// All Android state lives here, mutated on one worker thread so I don't need
-// locks everywhere. Keeps the Android port close to the desktop controller.
+// All Android state lives here, mutated on one worker thread, so no locks
+// needed. Keeps Android close to the desktop controller.
 class MeshController(private val app: Application) : EngineBus.Listener {
     private data class EngineStartResult(val ok: Boolean, val message: String?)
 
@@ -89,11 +89,11 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 }
             }, 1000, 1000, TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
-            // If the timer refuses to schedule, the tunnel still works without live graphs.
+            // Timer failed to start; the tunnel still works without live graphs.
         }
     }
 
-    // ---- bridge surface ----------------------------------------------------
+    // ---- bridge ------------------------------------------------------------
 
     fun submitRaw(requestJson: String, respond: (id: String, responseJson: String) -> Unit) {
         val request = try {
@@ -339,7 +339,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             if (state.status == "connected" && engineReady && live?.kind == "warp") {
                 val warp = warpNode()
                 if (warp != null) {
-                    // Reconnect so Aether really switches exit country.
+                    // Reconnect so Aether switches exit country.
                     startEngineFor(warp, resetFailover = true, interactive = false)
                     return snapshot()
                 }
@@ -783,8 +783,8 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             return false
         }
 
-        // The core being up is not enough. I send a real trace request
-        // through the tunnel before saying connected.
+        // Core being up isn't enough; send a real trace request through the
+        // tunnel before saying connected.
         val expectedCountry = if (node.kind == "warp") state.settings.warpCountry else null
         val probe = verifyTunnel(expectedCountry)
         if (probe == null) {
@@ -998,7 +998,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         try {
             future.get(6, TimeUnit.SECONDS)
         } catch (_: Exception) {
-            // I stop waiting after a few seconds; the system cleans up the service.
+            // Don't wait forever; the system cleans up the service.
         }
         synchronized(engineLock) {
             if (pendingStop === future) pendingStop = null

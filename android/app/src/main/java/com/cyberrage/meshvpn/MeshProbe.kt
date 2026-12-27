@@ -9,9 +9,9 @@ import java.net.SocketTimeoutException
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 
-// Real tunnel check: I open a SOCKS5 CONNECT through Xray's loopback inbound,
-// upgrade to TLS and fetch Cloudflare's trace page through the tunnel. Round
-// trip is the ping; loc/colo tell me where traffic actually exits.
+// Real tunnel check: SOCKS5 CONNECT through Xray's loopback inbound, upgrade
+// to TLS and fetch Cloudflare's trace page. Round trip is the ping; loc/colo
+// tell where traffic exits.
 
 const val TUNNEL_PROBE_TIMEOUT_MS = 6000L
 const val TRACE_HOST = "www.cloudflare.com"

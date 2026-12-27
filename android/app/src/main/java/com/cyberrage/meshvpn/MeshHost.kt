@@ -7,7 +7,7 @@ import android.webkit.JavascriptInterface
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 
-// I keep the bridge small so the web UI only talks to the controller through one narrow door.
+// Small bridge so the web UI only talks to the controller through MeshHost.
 class MeshHost(
     activity: Activity,
     private val controller: MeshController,
@@ -24,7 +24,7 @@ class MeshHost(
 
     @JavascriptInterface
     fun postMessage(json: String) {
-        // I hand the raw JSON to the controller and route the response back on the main thread.
+        // Hand raw JSON to the controller; reply goes back on the main thread.
         controller.submitRaw(json) { id, responseJson ->
             deliverResolve(id, responseJson)
         }
@@ -35,7 +35,7 @@ class MeshHost(
             val activity = activityRef.get() ?: return@setEventSink
             if (activity.isDestroyed || activity.isFinishing) return@setEventSink
             postToMain {
-                // I drop events until the page is ready so I don't call into a half-loaded WebView.
+                // Hold events until the page is ready, so the WebView isn't called half-loaded.
                 if (!pageReady) return@postToMain
                 evaluateJs("window.__meshEvent(${JSONObject.quote(eventJson)})")
             }
@@ -50,7 +50,7 @@ class MeshHost(
         postToMain {
             pageReady = true
             flushPendingResolves()
-            // I push the current state right away so the UI doesn't sit in a fake default state.
+            // Push current state immediately instead of leaving the UI on defaults.
             val state = try {
                 controller.stateEventJson()
             } catch (_: Throwable) {
@@ -60,7 +60,7 @@ class MeshHost(
             try {
                 controller.autoConnect()
             } catch (_: Throwable) {
-                // I don't let an auto-connect hiccup break the page load.
+                // Auto-connect failure shouldn't break page load.
             }
         }
     }

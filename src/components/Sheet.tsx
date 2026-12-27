@@ -1,8 +1,8 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 
-/* Bottom sheet: backdrop blur, drag handle, Esc/backdrop close.
-   Body scroll locks while open so the page behind stays put. */
+/* Bottom sheet: backdrop, drag handle, Esc/backdrop close. Locks body scroll
+   while open. */
 export function Sheet({
   open,
   title,

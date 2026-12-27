@@ -12,7 +12,7 @@ export function buildDiagnostics(state: MeshState): string {
   lines.push(`Engine:     ${state.engine.mode}${state.engine.ready ? "" : " (not ready)"}${state.engine.note ? ` — ${state.engine.note}` : ""}`);
   lines.push("");
 
-  // I keep WARP out of the relay count below. It has no health check to report.
+  // WARP has no health check, so leave it out of the relay count.
   const relays = state.nodes.filter((n) => n.kind !== "warp");
   const warpNode = state.nodes.find((n) => n.kind === "warp") ?? null;
   const active = state.nodes.find((n) => n.id === state.traffic.activeNodeId) ?? state.nodes.find((n) => n.id === state.activeNodeId);

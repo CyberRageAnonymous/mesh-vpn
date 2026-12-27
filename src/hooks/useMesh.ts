@@ -60,10 +60,9 @@ export function useMesh() {
     }
   }, []);
 
-  // State lands through one scheduler: hosts fire several updates per tick
-  // (connecting -> connected -> traffic), so I keep only the newest state
-  // and apply it once per animation frame. States that serialize the same
-  // as the last rendered one are dropped entirely — that is the churn.
+  // Hosts fire several updates per tick (connecting -> connected -> traffic),
+  // so keep only the newest and apply it once per animation frame. Skip states
+  // that serialize the same as the last rendered one.
   const lastStateJson = useRef<string | null>(null);
   const queuedState = useRef<MeshState | null>(null);
   const stateFrame = useRef<number | null>(null);

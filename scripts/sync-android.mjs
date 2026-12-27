@@ -6,8 +6,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "no
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// I resolve everything from my own location so I work no matter what
-// directory you happen to run me from.
+// Paths resolve from this file's location, so the script works from any cwd.
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCE = path.join(ROOT, "dist");
 const DEST = path.join(ROOT, "android", "app", "src", "main", "assets", "www");

@@ -1,11 +1,9 @@
 import { createMockHost } from "./mockHost";
 import type { MeshState } from "./types";
 
-// All host RPCs live here. Real hosts (Electron / Android) inject
-// window.MeshHost and answer through window.__meshResolve /
-// window.__meshEvent. In a plain browser I fall back to the demo host in
-// mockHost.ts, same protocol and shapes. Globals are set up before the
-// first call goes out.
+// Host RPC bridge. Electron and Android inject window.MeshHost and reply
+// through __meshResolve / __meshEvent. In a plain browser this falls back
+// to mockHost.ts with the same protocol and shapes.
 
 interface MeshHostLike {
   postMessage: (json: string) => void;

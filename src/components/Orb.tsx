@@ -1,8 +1,8 @@
 import { LoaderCircle, Power } from "lucide-react";
 import type { ConnectionStatus } from "../types";
 
-/* The big connect button. Layered glass orb, rotating aurora halo,
-   ripple rings while live, and a little orbiting dot while busy. */
+/* Connect button: glass orb, aurora halo, ripple ring while live, and an
+   orbiting dot while busy. */
 export function ConnectOrb({
   status,
   disabled,

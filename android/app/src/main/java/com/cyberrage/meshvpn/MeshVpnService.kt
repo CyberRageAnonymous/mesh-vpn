@@ -26,8 +26,8 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-// Callbacks from the tunnel service back to the controller. Fire-and-forget;
-// I swallow exceptions so a tearing-down service cannot crash the app.
+// Tunnel service callbacks. Fire-and-forget; exceptions are swallowed so a
+// dying service can't crash the app.
 object EngineBus {
     interface Listener {
         fun onEngineStarted(nodeId: String)
@@ -92,8 +92,8 @@ class MeshVpnService : VpnService() {
         private val AETHER_COLO_RE = Regex("""\bvia\s+([A-Z]{3})\b""")
         private val AETHER_EXIT_RE = Regex("""gool\s+exit:\s*[^,\r\n]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b""")
 
-        // I keep these readable so the controller can poll traffic and health
-        // without binding to the service instance.
+        // Kept readable so the controller can poll traffic and health without
+        // binding to the service instance.
         @Volatile
         var activeCore: CoreController? = null
 
@@ -107,8 +107,8 @@ class MeshVpnService : VpnService() {
         @Volatile
         var activeNodeId: String? = null
 
-        // I let the controller restart or block a live service in-process so a
-        // background failover never hits the foreground-service start limits.
+        // Lets the controller restart or block a live service in-process, so a
+        // background failover never hits foreground-service start limits.
         @Volatile
         private var instance: MeshVpnService? = null
 
@@ -631,7 +631,7 @@ class MeshVpnService : VpnService() {
                 }
             }
         } catch (_: Throwable) {
-            // The stream closes when I stop the process; waitFor below is the real end.
+            // Stream ends when the process is stopped; waitFor below gives the real exit.
         }
         val exitCode = try {
             proc.waitFor()
@@ -737,7 +737,7 @@ class MeshVpnService : VpnService() {
             } catch (_: Throwable) {
             }
         }
-        // I never join the reader from itself, and I keep the identity files.
+        // Don't join the reader from itself. Identity files stay.
         if (reader != null && reader !== Thread.currentThread()) {
             try {
                 reader.join(500)

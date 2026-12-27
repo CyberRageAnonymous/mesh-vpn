@@ -1,5 +1,5 @@
-// VLESS link parsing and subscription import. No Electron imports here so
-// the unit tests can run under plain node --test.
+// VLESS link parsing and subscription import. No Electron imports, so plain
+// node --test can load it.
 
 const { redact } = require("./redact.cjs");
 
