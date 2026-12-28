@@ -877,7 +877,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             }
             if (attempt < attempts - 1) {
                 try {
-                    Thread.sleep(400)
+                    // Short pause: the engine is already up, so a miss is
+                    // usually a reset or a wrong exit, not a cold start.
+                    Thread.sleep(200)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     return null

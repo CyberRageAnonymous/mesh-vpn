@@ -38,6 +38,13 @@ const WARP_READY_TIMEOUT_MS = 90000;
 const PEER_READY_TIMEOUT_MS = 12000;
 const POLL_INTERVAL_MS = 1000;
 const STOP_TIMEOUT_MS = 3000;
+// Aether's first few hundred milliseconds are CPU-bound: the QUIC handshake,
+// the obfuscation profile and the TLS work all happen before it goes back to
+// waiting on the network. sing-box booting at the same moment steals cycles
+// from it on a small machine and pushes the readiness gate back, so aether
+// gets that window alone. sing-box still finishes long before aether does, and
+// an aether that dies during the wait ends the wait early.
+const AETHER_HEAD_START_MS = 300;
 const USER_AGENT = "MeshVPN/0.1.0";
 
 function binName() {
@@ -296,6 +303,7 @@ class Engine {
   }
 
   async start(options) {
+    const mark = Date.now();
     this.usedPeer = false;
     const { node, settings } = options;
     const proxyOnly = options.proxyOnly ?? proxyOnlyMode();
@@ -303,6 +311,7 @@ class Engine {
     const exitCountry = warp ? (options.exitCountry ?? settings?.warpCountry ?? DEFAULT_WARP_COUNTRY) : null;
     if (warp && !isWarpCountry(exitCountry)) throw new Error(WARP_COUNTRY_ERROR);
     await this.stop();
+    this._timing(`stop ${Date.now() - mark}ms`);
     const binary = findBinary();
     const aetherBinary = warp ? findAetherBinary() : null;
     const psiphonBin = warp && usesPsiphon(exitCountry) ? findPsiphonBinary(aetherBinary) : null;
@@ -313,8 +322,12 @@ class Engine {
       warp && options.usePeer !== false && !usesPsiphon(exitCountry)
         ? readPinnedPeer(this.dataDir, exitCountry)
         : null;
-    const aetherPort = warp ? await pickFreePort() : null;
-    const probePort = proxyOnly ? null : await pickFreePort();
+    // Both ports come from the OS in parallel; serializing them added a couple
+    // of round trips to every connect for no reason.
+    const [aetherPort, probePort] = await Promise.all([
+      warp ? pickFreePort() : Promise.resolve(null),
+      proxyOnly ? Promise.resolve(null) : pickFreePort(),
+    ]);
     const config = buildConfig(node, settings, { proxyOnly, aetherPort, probePort });
     // I skip sing-box check here. Spawning that extra process adds about a
     // second to every connect and the generated config is covered by tests.
@@ -322,6 +335,7 @@ class Engine {
     fs.mkdirSync(this.dataDir, { recursive: true });
     const configPath = path.join(this.dataDir, "sing-box.json");
     fs.writeFileSync(configPath, JSON.stringify(cleanConfig(config), null, 2), { mode: 0o600 });
+    this._timing(`config ${Date.now() - mark}ms`);
 
     const runId = ++this.runId;
     this.stopping = false;
@@ -376,6 +390,18 @@ class Engine {
       aetherExitPromise.then((result) => { aetherExited = true; aetherExitInfo = result; });
     }
 
+    // Let aether have the machine for its handshake before the core boots.
+    if (aetherExitPromise) {
+      await Promise.race([
+        aetherExitPromise,
+        new Promise((resolve) => {
+          const headStart = setTimeout(resolve, AETHER_HEAD_START_MS);
+          headStart.unref?.();
+        }),
+      ]);
+      this._timing(`aether head start ${Date.now() - mark}ms`);
+    }
+
     const child = spawn(binary, ["run", "-c", configPath], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -401,6 +427,7 @@ class Engine {
 
     let exited = false;
     exitPromise.then(() => { exited = true; });
+    this._timing(`spawned ${Date.now() - mark}ms`);
 
     const apiUrl = (endpoint) => `http://127.0.0.1:${config.experimental.clash_api.external_controller.split(":")[1]}${endpoint}`;
     const headers = { Authorization: `Bearer ${config.experimental.clash_api.secret}`, "User-Agent": USER_AGENT };
@@ -416,7 +443,10 @@ class Engine {
             signal: AbortSignal.timeout(400),
             cache: "no-store",
           });
-          if (res.ok) coreReady = true;
+          if (res.ok) {
+            coreReady = true;
+            this._timing(`core ready ${Date.now() - mark}ms`);
+          }
         } catch {
           // Core is still booting.
         }
@@ -424,7 +454,10 @@ class Engine {
       // Aether binds its SOCKS port early, before the MASQUE tunnel is up, so
       // a TCP connect lies. I wait for its "socks5 server listening" log line
       // instead, which only fires once the exit is ready.
-      if (warp && !socksReady) socksReady = this.aetherListening;
+      if (warp && !socksReady) {
+        socksReady = this.aetherListening;
+        if (socksReady) this._timing(`aether ready ${Date.now() - mark}ms`);
+      }
       if (coreReady && socksReady) break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
@@ -455,6 +488,7 @@ class Engine {
     }
 
     this.ready = true;
+    this._timing(`engine start total ${Date.now() - mark}ms`);
     // Save the working gateway with its country so the next warm connect can
     // pin it, and a different country never reuses it.
     if (warp && !usesPsiphon(exitCountry)) rememberPinnedPeer(this.dataDir, exitCountry);
@@ -475,6 +509,13 @@ class Engine {
       if (this.colo || this.country) this.onColo(this.colo, this.country);
     }
     return this.meta;
+  }
+
+  // Connect phase timings. Off unless MESH_CONNECT_DEBUG=1, so the log tab
+  // stays quiet for everyone else.
+  _timing(message) {
+    if (process.env.MESH_CONNECT_DEBUG !== "1") return;
+    this.emitLog("info", `[timing] ${message}`);
   }
 
   captureOutput(text) {

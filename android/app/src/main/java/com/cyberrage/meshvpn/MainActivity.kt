@@ -3,7 +3,9 @@ package com.cyberrage.meshvpn
 import android.app.Activity
 import android.content.Intent
 import android.content.res.AssetManager
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -42,12 +44,23 @@ class MainActivity : Activity(), VpnConsentHost {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Saved look before the page loads, so WebView doesn't flash dark on light theme.
+        val (style, theme) = MeshStore.readAppearance(this)
+        val lightBoot = theme == "light" || (theme == "system" &&
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_NO)
+        val bootColor = if (lightBoot) Color.parseColor("#EDF3F8") else Color.parseColor("#05070F")
+
+        window.setBackgroundDrawable(ColorDrawable(bootColor))
+        window.statusBarColor = bootColor
+        window.navigationBarColor = bootColor
+        applyLightStatusBar(lightBoot)
+
         val root = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor(Color.parseColor("#05070F"))
+            setBackgroundColor(bootColor)
             fitsSystemWindows = true
         }
 
@@ -56,7 +69,7 @@ class MainActivity : Activity(), VpnConsentHost {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor(Color.parseColor("#05070F"))
+            setBackgroundColor(bootColor)
             fitsSystemWindows = true
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
@@ -81,7 +94,18 @@ class MainActivity : Activity(), VpnConsentHost {
 
         // Load from a fake https origin and serve assets from the APK. Vite emits
         // ES modules, and a file:// page has a null origin the WebView blocks.
-        webView.loadUrl(ASSET_BASE_URL + "index.html")
+        // Query carries the saved look into index.html's pre-paint script.
+        webView.loadUrl("$ASSET_BASE_URL" + "index.html?style=$style&theme=$theme")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyLightStatusBar(light: Boolean) {
+        val flags = window.decorView.systemUiVisibility
+        window.decorView.systemUiVisibility = if (light) {
+            flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        } else {
+            flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+        }
     }
 
     private fun configureWebView(view: WebView) {

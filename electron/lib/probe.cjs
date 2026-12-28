@@ -4,9 +4,29 @@
 const net = require("node:net");
 const tls = require("node:tls");
 
-const TRACE_HOST = "www.cloudflare.com";
+// The fast path talks to 1.1.1.1 by IP, so nothing has to resolve inside the
+// tunnel: a domain CONNECT would make sing-box open a fresh DoH connection
+// through the proxy just to learn where the trace host lives. 1.1.1.1 serves
+// /cdn-cgi/trace under the cloudflare-dns.com certificate, so the TLS SNI and
+// the Host header stay real Cloudflare names and the answer still carries
+// loc and colo.
+const TRACE_IP = "1.1.1.1";
+const TRACE_PORT = 443;
+const TRACE_SERVERNAME = "cloudflare-dns.com";
+// Some exits block 1.1.1.1 outright. Those get the original domain CONNECT,
+// which costs a remote DNS lookup through the tunnel but always resolves.
+const FALLBACK_HOST = "www.cloudflare.com";
+
 const DEFAULT_TIMEOUT_MS = 6000;
+// Only swap targets while there is real budget left, so a dead tunnel still
+// fails in about one attempt's time instead of paying for both targets.
+const MIN_FALLBACK_MS = 500;
 const USER_AGENT = "MeshVPN/0.1.0";
+
+const TARGETS = [
+  { ip: [1, 1, 1, 1], host: TRACE_IP, servername: TRACE_SERVERNAME },
+  { ip: null, host: FALLBACK_HOST, servername: FALLBACK_HOST },
+];
 
 function field(text, name) {
   const match = new RegExp(`(?:^|\\n)${name}=([^\\s\\r]+)`).exec(text);
@@ -41,24 +61,35 @@ function decodeChunked(buffer) {
   }
 }
 
-function socksProbe(socksPort, options = {}) {
-  const port = Number(socksPort);
-  const requested = Number(options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT_MS);
-  const timeoutMs = Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_TIMEOUT_MS;
+function connectRequest(target) {
+  const portBytes = Buffer.from([(TRACE_PORT >> 8) & 0xff, TRACE_PORT & 0xff]);
+  if (target.ip) {
+    return Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x01, ...target.ip]), portBytes]);
+  }
+  const host = Buffer.from(target.host, "utf8");
+  return Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, host.length]), host, portBytes]);
+}
 
+// One attempt against one target. Resolves with the trace, or rejects with
+// { error, sentConnect } so the caller can decide whether the fallback target
+// is worth trying inside the remaining budget. `timeoutMs` is the shared
+// deadline's remaining time, not a fresh budget.
+function runAttempt(port, target, timeoutMs, options) {
   return new Promise((resolve, reject) => {
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      reject(new Error("WARP probe needs a valid SOCKS port."));
-      return;
-    }
-
     const startedAt = Date.now();
     let socket = null;
     let tlsSocket = null;
     let settled = false;
     let stage = "connect";
+    let sentConnect = false;
     let buffer = Buffer.alloc(0);
     const chunks = [];
+    // Stage marks are only collected when the caller asks for them, so the
+    // normal probe path costs nothing extra.
+    const marks = {};
+    const mark = (name) => {
+      if (options.stages) marks[name] = Date.now() - startedAt;
+    };
 
     const timer = setTimeout(() => fail(new Error("WARP probe timed out.")), timeoutMs);
     timer.unref?.();
@@ -75,7 +106,10 @@ function socksProbe(socksPort, options = {}) {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err instanceof Error ? err : new Error(String(err || "WARP probe failed.")));
+      reject({
+        error: err instanceof Error ? err : new Error(String(err || "WARP probe failed.")),
+        sentConnect,
+      });
     }
 
     function succeed(value) {
@@ -120,11 +154,13 @@ function socksProbe(socksPort, options = {}) {
       if (!body) return undefined;
 
       const parsed = parseTrace(body.toString("utf8"));
-      return succeed({
+      const result = {
         pingMs: Math.max(0, Math.round(Date.now() - startedAt)),
         country: parsed?.loc ?? null,
         colo: parsed?.colo ?? null,
-      });
+      };
+      if (options.stages) result.stages = { ...marks };
+      return succeed(result);
     }
 
     function upgradeToTls(extra) {
@@ -135,7 +171,7 @@ function socksProbe(socksPort, options = {}) {
       const leftover = extra && extra.length ? Buffer.from(extra) : null;
       if (leftover) socket.unshift(leftover);
       try {
-        const tlsOptions = { socket, servername: TRACE_HOST };
+        const tlsOptions = { socket, servername: target.servername };
         if (options.ca) tlsOptions.ca = options.ca;
         tlsSocket = tls.connect(tlsOptions);
       } catch (err) {
@@ -143,8 +179,9 @@ function socksProbe(socksPort, options = {}) {
       }
       tlsSocket.once("error", fail);
       tlsSocket.on("secureConnect", () => {
+        mark("tls");
         tlsSocket.write(
-          `GET /cdn-cgi/trace HTTP/1.1\r\nHost: ${TRACE_HOST}\r\nUser-Agent: ${USER_AGENT}\r\nConnection: close\r\n\r\n`,
+          `GET /cdn-cgi/trace HTTP/1.1\r\nHost: ${target.servername}\r\nUser-Agent: ${USER_AGENT}\r\nConnection: close\r\n\r\n`,
         );
       });
       tlsSocket.on("data", (data) => {
@@ -174,6 +211,7 @@ function socksProbe(socksPort, options = {}) {
       if (buffer.length < total) return;
       const extra = buffer.subarray(total);
       buffer = Buffer.alloc(0);
+      mark("dial");
       upgradeToTls(extra);
     }
 
@@ -191,6 +229,7 @@ function socksProbe(socksPort, options = {}) {
     });
     socket.once("connect", () => {
       stage = "greeting";
+      mark("connect");
       socket.write(Buffer.from([0x05, 0x01, 0x00]));
     });
     socket.on("data", (chunk) => {
@@ -205,12 +244,9 @@ function socksProbe(socksPort, options = {}) {
           }
           buffer = Buffer.from(buffer.subarray(2));
           stage = "connectReply";
-          const host = Buffer.from(TRACE_HOST, "utf8");
-          socket.write(Buffer.concat([
-            Buffer.from([0x05, 0x01, 0x00, 0x03, host.length]),
-            host,
-            Buffer.from([0x01, 0xbb]),
-          ]));
+          mark("greeting");
+          sentConnect = true;
+          socket.write(connectRequest(target));
           if (buffer.length) handleConnectReply();
           return;
         }
@@ -222,4 +258,56 @@ function socksProbe(socksPort, options = {}) {
   });
 }
 
-module.exports = { parseTrace, socksProbe, DEFAULT_TIMEOUT_MS };
+function socksProbe(socksPort, options = {}) {
+  const port = Number(socksPort);
+  const requested = Number(options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_TIMEOUT_MS;
+
+  return new Promise((resolve, reject) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      reject(new Error("WARP probe needs a valid SOCKS port."));
+      return;
+    }
+
+    // Both targets share one deadline: the fallback is a safety net, not a
+    // second full-length attempt.
+    const deadline = Date.now() + timeoutMs;
+    let index = 0;
+    let lastError = null;
+
+    const runNext = () => {
+      const target = TARGETS[index];
+      index += 1;
+      const remaining = deadline - Date.now();
+      if (!target || remaining <= 0) {
+        reject(lastError || new Error("WARP probe timed out."));
+        return;
+      }
+      runAttempt(port, target, remaining, options).then(resolve, ({ error, sentConnect }) => {
+        lastError = error;
+        // A failure before the CONNECT went out (bad greeting, dead SOCKS
+        // port) is target-independent, and a tiny budget cannot finish the
+        // slow path anyway; in both cases the first error is the real one.
+        const budgetLeft = deadline - Date.now();
+        if (index < TARGETS.length && sentConnect && budgetLeft >= MIN_FALLBACK_MS) {
+          runNext();
+        } else {
+          reject(error);
+        }
+      });
+    };
+
+    runNext();
+  });
+}
+
+module.exports = {
+  parseTrace,
+  socksProbe,
+  DEFAULT_TIMEOUT_MS,
+  TRACE_IP,
+  TRACE_PORT,
+  TRACE_SERVERNAME,
+  FALLBACK_HOST,
+  MIN_FALLBACK_MS,
+};

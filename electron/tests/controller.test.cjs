@@ -933,7 +933,7 @@ test("WARP connect verifies the tunnel through probePort and stores real ping, c
   assert.equal(state.traffic.colo, "LHR");
   assert.equal(calls.probes.length, 1);
   assert.equal(calls.probes[0].port, engine.probePort);
-  assert.equal(calls.probes[0].opts.timeoutMs, 6000);
+  assert.equal(calls.probes[0].opts.timeoutMs, 3000);
 });
 
 test("relay connect verifies the tunnel through probePort and fills missing colo from the probe", async (t) => {
@@ -972,7 +972,8 @@ test("connect fails with a clear error and stops the engine when every tunnel pr
   assert.equal(engine.isRunning(), false);
   assert.ok(engine.stopCalls >= 1);
   assert.equal(calls.probes.length, 3);
-  assert.ok(calls.probes.every((entry) => entry.port === 1080 && entry.opts.timeoutMs === 6000));
+  assert.ok(calls.probes.every((entry) => entry.port === 1080));
+  assert.deepEqual(calls.probes.map((entry) => entry.opts.timeoutMs), [3000, 4500, 6000]);
   assert.ok(state.logs.some((l) => l.level === "error" && /Could not connect to Aether WARP: The tunnel started/.test(l.message)));
 });
 
@@ -1327,4 +1328,88 @@ test("WARP monitor counts exit-country mismatches as failed checks and drops aft
   assert.equal(state.traffic.error, "Aether WARP stopped passing traffic.");
   assert.equal(state.traffic.country, null);
   assert.equal(engine.isRunning(), false);
+});
+
+test("connect timing knobs default to snappy but safe values", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-ctrl-"));
+  const store = new AppStore({ dataDir: dir, platform: "linux", version: "0.1.0" });
+  const controller = new MeshController({ store, engine: new FakeEngine(), monitorMs: 0 });
+  try {
+    assert.equal(controller.verifyAttempts, 3);
+    assert.equal(controller.verifyDelayMs, 180);
+    assert.deepEqual(controller.verifyTimeouts, [3000, 4500, 6000]);
+    assert.equal(controller.healthFreshMs, 15000);
+    // Bad overrides fall back to the defaults instead of breaking the loop.
+    const broken = new MeshController({
+      store,
+      engine: new FakeEngine(),
+      monitorMs: 0,
+      verifyTimeouts: ["nope", -5],
+    });
+    assert.deepEqual(broken.verifyTimeouts, [3000, 4500, 6000]);
+    broken._stopMonitor();
+  } finally {
+    controller._stopMonitor();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("smart route reuses fresh health on a quick reconnect instead of re-testing", async (t) => {
+  const { controller, calls } = setup(t, {
+    latencies: { "slow.example.workers.dev": 90, "fast.example.workers.dev": 22 },
+  });
+  await addRelay(controller, "Slow", "slow.example.workers.dev");
+  const fast = await addRelay(controller, "Fast", "fast.example.workers.dev");
+
+  let state = await controller.connect();
+  assert.equal(state.status, "connected");
+  assert.equal(state.activeNodeId, fast.id);
+  assert.equal(calls.tested, 1);
+
+  await controller.disconnect();
+  state = await controller.connect();
+  assert.equal(state.status, "connected");
+  assert.equal(state.activeNodeId, fast.id);
+  assert.equal(calls.tested, 1, "fresh health should be reused on a quick reconnect");
+
+  // Once the freshness window passes, connect tests the relays again.
+  for (const node of controller.store.state.nodes) {
+    const health = controller.store.state.health[node.id];
+    if (health) health.lastChecked = Date.now() - 60000;
+  }
+  await controller.disconnect();
+  state = await controller.connect();
+  assert.equal(state.status, "connected");
+  assert.equal(calls.tested, 2);
+  assert.equal(state.activeNodeId, fast.id);
+});
+
+test("a relay that fails tunnel verification is re-tested on the next smart connect", async (t) => {
+  let failProbe = true;
+  const { controller, calls } = setup(t, {
+    latencies: { "slow.example.workers.dev": 90, "fast.example.workers.dev": 22 },
+    socksProbe: async () => {
+      if (failProbe) throw new Error("WARP probe timed out.");
+      return { pingMs: 30, country: "NL", colo: "AMS" };
+    },
+  });
+  const fast = await addRelay(controller, "Fast", "fast.example.workers.dev");
+  await addRelay(controller, "Slow", "slow.example.workers.dev");
+
+  let state = await controller.connect();
+  assert.equal(state.status, "error");
+  assert.equal(state.traffic.error, "The tunnel started but no traffic passed through it.");
+  assert.equal(state.activeNodeId, fast.id);
+  assert.equal(calls.tested, 1);
+  // The pick keeps its status but loses its fresh timestamp, so smart route
+  // cannot trust the same answer on the next connect.
+  assert.equal(controller.store.state.health[fast.id].status, "online");
+  assert.equal(controller.store.state.health[fast.id].lastChecked, null);
+
+  failProbe = false;
+  state = await controller.connect();
+  assert.equal(state.status, "connected");
+  assert.equal(calls.tested, 2, "the failed relay must be tested again");
+  assert.equal(state.activeNodeId, fast.id);
+  assert.equal(state.traffic.activeNodeId, fast.id);
 });

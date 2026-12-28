@@ -30,6 +30,28 @@ let shutdownDone = false;
 
 const DEV_URL = process.env.MESH_DEV_URL || "";
 const DIST_INDEX = path.join(__dirname, "..", "dist", "index.html");
+const STYLES = new Set(["lite", "glass"]);
+const THEMES = new Set(["system", "dark", "light"]);
+
+// Saved look for the very first paint; index.html reads these query params.
+function savedAppearance() {
+  const settings = (store && store.state && store.state.settings) || {};
+  return {
+    style: STYLES.has(settings.style) ? settings.style : "lite",
+    theme: THEMES.has(settings.theme) ? settings.theme : "system",
+  };
+}
+
+function devUrlWithAppearance(saved) {
+  try {
+    const url = new URL(DEV_URL);
+    url.searchParams.set("style", saved.style);
+    url.searchParams.set("theme", saved.theme);
+    return url.toString();
+  } catch {
+    return DEV_URL;
+  }
+}
 
 function overlayPalette(theme) {
   const dark = theme === "dark" || (theme === "system" && nativeTheme.shouldUseDarkColors);
@@ -40,7 +62,13 @@ function overlayPalette(theme) {
 
 function applyOverlay(theme = currentTheme) {
   currentTheme = theme;
-  if (!mainWindow || mainWindow.isDestroyed() || process.platform === "darwin") return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.setBackgroundColor(overlayPalette(theme).color);
+  } catch {
+    // Some platforms ignore live background color changes.
+  }
+  if (process.platform === "darwin") return;
   try {
     mainWindow.setTitleBarOverlay({ ...overlayPalette(theme), height: 38 });
   } catch {
@@ -112,6 +140,8 @@ function openExternalUrl(url) {
 
 function createWindow() {
   const isMac = process.platform === "darwin";
+  const saved = savedAppearance();
+  currentTheme = saved.theme;
   const palette = overlayPalette(currentTheme);
   const windowOptions = {
     width: 440,
@@ -120,7 +150,7 @@ function createWindow() {
     minHeight: 680,
     show: false,
     title: "Mesh VPN",
-    backgroundColor: "#05070f",
+    backgroundColor: palette.color,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -194,9 +224,9 @@ function createWindow() {
   });
 
   if (DEV_URL) {
-    void mainWindow.loadURL(DEV_URL);
+    void mainWindow.loadURL(devUrlWithAppearance(saved));
   } else {
-    void mainWindow.loadFile(DIST_INDEX);
+    void mainWindow.loadFile(DIST_INDEX, { query: { style: saved.style, theme: saved.theme } });
   }
 }
 
@@ -254,7 +284,7 @@ function start() {
       emit: (event) => pushEvent(event),
       onThemeChange: (theme) => applyOverlay(theme),
     });
-    currentTheme = store.state.settings.theme;
+    currentTheme = savedAppearance().theme;
     nativeTheme.on("updated", () => applyOverlay(currentTheme));
 
     registerIpc();

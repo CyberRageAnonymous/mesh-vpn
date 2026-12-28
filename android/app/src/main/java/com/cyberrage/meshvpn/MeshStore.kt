@@ -19,6 +19,29 @@ class MeshStore(context: Context) {
         private val DNS_CHOICES = setOf("cloudflare", "google")
         private val LOG_LEVELS = setOf("info", "warn", "error")
         private val NODE_SOURCES = setOf("builtin", "subscription", "manual")
+
+        // Read-only peek for the WebView boot URL. load() writes state and
+        // spawns side effects, so MainActivity shouldn't call it before loadUrl.
+        // Returns (style, theme).
+        fun readAppearance(context: Context): Pair<String, String> {
+            var style = "lite"
+            var theme = "system"
+            try {
+                val file = File(context.filesDir, "state.json")
+                if (file.exists()) {
+                    val settings = JSONObject(file.readText(Charsets.UTF_8)).optJSONObject("settings")
+                    if (settings != null) {
+                        val rawStyle = settings.optString("style", "lite")
+                        val rawTheme = settings.optString("theme", "system")
+                        if (rawStyle in STYLES) style = rawStyle
+                        if (rawTheme in THEMES) theme = rawTheme
+                    }
+                }
+            } catch (_: Exception) {
+                // Corrupt or missing state falls back to defaults; load() repairs it.
+            }
+            return style to theme
+        }
     }
 
     fun makeLog(level: String, message: String): LogEntry {

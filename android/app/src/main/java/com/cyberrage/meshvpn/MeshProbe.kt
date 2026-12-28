@@ -11,10 +11,14 @@ import javax.net.ssl.SSLSocket
 
 // Real tunnel check: SOCKS5 CONNECT through Xray's loopback inbound, upgrade
 // to TLS and fetch Cloudflare's trace page. Round trip is the ping; loc/colo
-// tell where traffic exits.
+// tell where traffic exits. I dial the 1.1.1.1 IP literal on purpose so
+// neither side needs to resolve a hostname before TLS starts. The socket
+// still uses cloudflare-dns.com for SNI and cert checks, so they stay real.
 
 const val TUNNEL_PROBE_TIMEOUT_MS = 6000L
-const val TRACE_HOST = "www.cloudflare.com"
+const val TRACE_ADDR = "1.1.1.1"
+const val TRACE_HOST = "cloudflare-dns.com"
+private const val TRACE_PORT = 443
 private const val TRACE_PATH = "/cdn-cgi/trace"
 private const val PROBE_AGENT = "MeshVPN/0.1.0"
 private const val MAX_TRACE_BYTES = 64 * 1024
@@ -108,16 +112,21 @@ fun probeTunnel(socksPort: Int, timeoutMs: Long = TUNNEL_PROBE_TIMEOUT_MS): Tunn
             throw IllegalStateException("Tunnel SOCKS refused the greeting.")
         }
 
-        val host = TRACE_HOST.toByteArray(Charsets.UTF_8)
-        val request = ByteArray(7 + host.size)
-        request[0] = 0x05
-        request[1] = 0x01
-        request[2] = 0x00
-        request[3] = 0x03
-        request[4] = host.size.toByte()
-        System.arraycopy(host, 0, request, 5, host.size)
-        request[5 + host.size] = 0x01
-        request[6 + host.size] = 0xBB.toByte()
+        // SOCKS5 CONNECT with ATYP IPv4, so Xray never has to resolve
+        // anything on this path.
+        val octets = TRACE_ADDR.split('.').map { it.toInt() }
+        val request = byteArrayOf(
+            0x05,
+            0x01,
+            0x00,
+            0x01,
+            octets[0].toByte(),
+            octets[1].toByte(),
+            octets[2].toByte(),
+            octets[3].toByte(),
+            (TRACE_PORT shr 8).toByte(),
+            (TRACE_PORT and 0xFF).toByte(),
+        )
         out.write(request)
         out.flush()
 
@@ -133,8 +142,10 @@ fun probeTunnel(socksPort: Int, timeoutMs: Long = TUNNEL_PROBE_TIMEOUT_MS): Tunn
         }
         readExact(input, extra + 2)
 
+        // SNI and hostname verification both use cloudflare-dns.com, which
+        // the 1.1.1.1 certificate really covers.
         val factory = SSLContext.getDefault().socketFactory
-        val ssl = factory.createSocket(raw, TRACE_HOST, 443, true) as SSLSocket
+        val ssl = factory.createSocket(raw, TRACE_HOST, TRACE_PORT, true) as SSLSocket
         tls = ssl
         val params = ssl.sslParameters
         params.endpointIdentificationAlgorithm = "HTTPS"

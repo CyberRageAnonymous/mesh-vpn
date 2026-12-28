@@ -9,9 +9,13 @@ something, update all four.
 - Package / app id: `com.cyberrage.meshvpn`.
 - Version: `0.1.0` (versionCode 1).
 - UI language: **English only**. Dark is the default color theme; Light and System also work.
-  **Lite** is the default visual style (flat surfaces, no blur/glow/motion, cheap on weak
-  phones); **Liquid Glass** is opt-in via `settings.style` and uses soft gradients, borders
-  and light shadows without backdrop blur or looping background motion.
+  **Lite** is the default visual style (flat surfaces, no blur/glow/motion except the
+  spinner, cheap on weak phones); **Liquid Glass** is opt-in via `settings.style` and uses
+  soft gradients, borders and light shadows without backdrop blur or looping background
+  motion. Glass motion animates only transform/opacity (busy orbit dot, live ripple, live
+  flow dots, page/sheet/toast entrances) with no paint-heavy transitions. Hosts pass the
+  saved `?style=lite|glass&theme=system|dark|light` query to `index.html`, whose inline
+  head script applies the saved look before first paint.
 - Status labels: `Unprotected` (idle), `Connecting…`, `Connected` (green pill with shield
   check, plus a "VPN is ON" banner on Home showing exit country/colo when known),
   `Disconnecting…`, `Connection issue`. The orb shows `ON` and the Home tab gets an `ON`
@@ -251,11 +255,13 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   Android stops Aether and respawns without `--peer` on the same loopback port the
   already-written Xray config points at. `--exit-loc` stays unchanged, and the trace
   country check still runs after readiness.
-- Start Aether and the local core together to overlap boot time. Readiness waits for
-  Aether's `socks5 server listening` log line (not a TCP connect, because Aether binds the
-  port before the tunnel is ready) plus the core Clash API/process: desktop polls every
-  20ms, Android waits on a per-spawn latch that the Aether log reader signals (12s for a
-  pinned peer, otherwise up to 90s since a helper handshake can take 30-45s). Android's
+- Start Aether and the local core together to overlap boot time. Desktop picks the free
+  ports in parallel and gives Aether a 300ms head start before spawning sing-box, which
+  still finishes booting long before Aether's ready line. Readiness waits for Aether's
+  `socks5 server listening` log line (not a TCP connect, because Aether binds the port
+  before the tunnel is ready) plus the core Clash API/process: desktop polls every 20ms,
+  Android waits on a per-spawn latch that the Aether log reader signals (12s for a pinned
+  peer, otherwise up to 90s since a helper handshake can take 30-45s). Android's
   controller start wait is 120s so the pinned-then-fresh fallback fits. Desktop
   auto-connect starts 50ms after `did-finish-load`. On stop kill Aether and keep the
   identity files and helper state.
@@ -266,13 +272,14 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   `warpCountry`. Keep `parseColo` working for the `via <COLO>` form.
 - WARP has no HTTP health entry, but it still gets a real ping. Right after the engine
   reports ready (and on each ~30s monitor tick while live) the host sends a small HTTPS
-  request through the tunnel to `https://www.cloudflare.com/cdn-cgi/trace` (6s timeout)
-  and stores the full round-trip time in `traffic.pingMs`. The trace body's `loc=<CC>`
-  and `colo=<COLO>` also fill `traffic.country` / `traffic.colo` when present. Both
-  hosts probe through a loopback mixed/SOCKS inbound that goes out through the live
-  tunnel (desktop `engine.probePort`; Android Xray's local SOCKS inbound). For WARP, a
-  probe is only accepted when `loc` equals `settings.warpCountry`; a different or missing
-  country is not reported as connected. See Connectivity verification below.
+  request through the tunnel to Cloudflare's trace page by dialing `1.1.1.1:443` with TLS
+  SNI and Host `cloudflare-dns.com` (`/cdn-cgi/trace`, 6s timeout) and stores the full
+  round-trip time in `traffic.pingMs`. The trace body's `loc=<CC>` and `colo=<COLO>` also
+  fill `traffic.country` / `traffic.colo` when present. Both hosts probe through a
+  loopback mixed/SOCKS inbound that goes out through the live tunnel (desktop
+  `engine.probePort`; Android Xray's local SOCKS inbound). For WARP, a probe is only
+  accepted when `loc` equals `settings.warpCountry`; a different or missing country is
+  not reported as connected. See Connectivity verification below.
 - While WARP is live, a failed or wrong-country monitor probe keeps the last
   ping/country/colo and bumps a failure counter. Any good matching probe resets it.
   Three failed ticks in a row count as a drop: stop the engine, log `Aether WARP stopped
@@ -285,9 +292,12 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 ## Connectivity verification (both hosts)
 
 - An engine reporting ready is not enough to call the tunnel connected. The host sends
-  the Cloudflare trace request (`https://www.cloudflare.com/cdn-cgi/trace`, 6s timeout)
-  through the local tunnel inbound right after the engine starts, up to 3 attempts
-  (~400ms apart).
+  the Cloudflare trace request (`/cdn-cgi/trace`) through the local tunnel inbound right
+  after the engine starts, up to 3 attempts. Both hosts dial the `1.1.1.1:443` IP literal
+  with TLS SNI and HTTP Host `cloudflare-dns.com`, so no DNS lookup sits before TLS.
+  Desktop falls back to a `www.cloudflare.com` domain CONNECT when an exit rejects the IP
+  CONNECT, sharing the same deadline. Desktop waits 180ms between attempts with per-try
+  timeouts of 3s, 4.5s and 6s; Android waits 200ms with 6s per try.
 - Only after a probe succeeds may the host set status `connected`, `engine.ready = true`
   and start the monitor. That probe sets `traffic.pingMs`, `traffic.country` and
   `traffic.colo` from the trace result (plus any Aether exit log values already seen).
@@ -310,7 +320,10 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
 - `connect`:
   1. If `nodeId` is given, use that node and turn Smart Route off.
   2. If `smartRoute` is on or there is no valid selection: test the VLESS relays (never
-     WARP). If at least one relay is online, pick the fastest online relay. Otherwise
+     WARP). On desktop, connect reuses relay health checked in the last 15s instead of
+     re-testing it; the Test button and failover still test every relay, and a relay that
+     fails tunnel verification loses its fresh timestamp so the next smart connect tests
+     it again. If at least one relay is online, pick the fastest online relay. Otherwise
      pick the built-in Aether WARP node, even if there are no relays at all. Only error
      "No live relays. Try testing again." if no relay is online and WARP is absent.
   3. Transition `connecting` -> start engine (VLESS or WARP) -> `connected` when live.
@@ -418,7 +431,10 @@ Subscription is served from `/sub`; the WS endpoint path is `/mesh` by default.
 - Aether licenses ship beside the binary (`resources/bin/aether-LICENSES/` on desktop,
   `assets/aether/LICENSES/` on Android).
 - UI entry: `dist/index.html` (Vite `base: "./"`), copied to
-  `android/app/src/main/assets/www/` by `scripts/sync-android.mjs`.
+  `android/app/src/main/assets/www/` by `scripts/sync-android.mjs`. Electron and Android
+  load it with `?style=lite|glass&theme=system|dark|light`; the inline head script
+  resolves `system` and applies the saved style/theme before first paint, and `App.tsx`
+  keeps live setting and system-theme changes in sync.
 - Desktop bundles UI from `dist/`; resources live in `resources/`.
 
 ## Where things live

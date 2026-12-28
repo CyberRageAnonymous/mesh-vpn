@@ -12,6 +12,10 @@ import { LogsSheet } from "./sheets/LogsSheet";
 
 type SheetId = "add" | "logs" | null;
 
+function savedSetting<T extends string>(raw: string | undefined, allowed: readonly T[], fallback: T): T {
+  return allowed.includes(raw as T) ? (raw as T) : fallback;
+}
+
 // Ink/navy backdrop with a couple of washes. Lite hides the washes.
 function AuroraBackground() {
   return (
@@ -37,12 +41,17 @@ export default function App() {
   const openLogs = useCallback(() => setSheet("logs"), []);
   const closeSheet = useCallback(() => setSheet(null), []);
 
-  // Theme comes from the host state. "system" follows the OS live.
-  // Style defaults to lite, so the splash and old saves start in lite.
-  const themeSetting = state?.settings.theme ?? "dark";
-  const styleSetting = state?.settings.style ?? "lite";
+  // Hosts pre-paint the saved style/theme in index.html. Respect those while
+  // state is still null so the splash never snaps back to dark/lite.
+  // "system" follows the OS live once state arrives.
+  const root = document.documentElement;
+  const themeSetting =
+    state?.settings.theme ??
+    savedSetting(root.dataset.themeSetting, ["system", "dark", "light"] as const, "system");
+  const styleSetting =
+    state?.settings.style ??
+    savedSetting(root.dataset.styleSetting, ["lite", "glass"] as const, "lite");
   useEffect(() => {
-    const root = document.documentElement;
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
     const media = window.matchMedia("(prefers-color-scheme: light)");
 
@@ -52,6 +61,8 @@ export default function App() {
       root.dataset.theme = resolved;
       root.style.colorScheme = resolved;
       root.dataset.style = styleSetting;
+      root.dataset.themeSetting = themeSetting;
+      root.dataset.styleSetting = styleSetting;
       if (meta) meta.content = resolved === "light" ? "#edf3f8" : "#05070f";
     };
 

@@ -9,10 +9,32 @@
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <title>Mesh VPN</title>
     <style>
-      /* paint the midnight canvas before the bundle arrives */
+      /* paint the saved canvas before the bundle arrives */
       html { background: #05070f; }
-      html[data-theme="light"] { background: #edf3fb; }
+      html[data-theme="light"] { background: #edf3f8; }
     </style>
+    <script>
+      // Hosts know the saved style/theme before loading the page. Apply them
+      // here so the splash and the very first paint already match.
+      (function () {
+        var root = document.documentElement;
+        var params = new URLSearchParams(location.search);
+        var style = params.get("style");
+        var theme = params.get("theme");
+        if (style !== "lite" && style !== "glass") style = "lite";
+        if (theme !== "system" && theme !== "dark" && theme !== "light") theme = "system";
+        var resolved = theme === "system"
+          ? (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+          : theme;
+        root.dataset.styleSetting = style;
+        root.dataset.themeSetting = theme;
+        root.dataset.style = style;
+        root.dataset.theme = resolved;
+        root.style.colorScheme = resolved;
+        var meta = document.getElementById("meta-theme-color");
+        if (meta) meta.content = resolved === "light" ? "#edf3f8" : "#05070f";
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

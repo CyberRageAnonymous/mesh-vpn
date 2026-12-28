@@ -10,6 +10,21 @@ const { proxyOnlyMode, BUILTIN_WARP_NODE } = require("./store.cjs");
 const { DEFAULT_WARP_COUNTRY, WARP_COUNTRY_ERROR, isWarpCountry } = require("./aether.cjs");
 
 const BOOLEAN_SETTINGS = ["autoConnect", "smartRoute", "autoFailover", "killSwitch"];
+// Retry cadence while the tunnel warms up: the first attempt usually lands on
+// a ready tunnel, so the delay only matters when something is still settling.
+const DEFAULT_VERIFY_DELAY_MS = 180;
+// A hung probe should hand the next attempt the wheel quickly; later attempts
+// get a longer leash because the tunnel may still be coming up.
+const DEFAULT_VERIFY_TIMEOUTS = [3000, 4500, 6000];
+// Health checked this recently is good enough to pick a relay from on connect,
+// so a quick disconnect/reconnect does not pay for a full re-test.
+const DEFAULT_HEALTH_FRESH_MS = 15000;
+
+function normalizeVerifyTimeouts(value) {
+  if (!Array.isArray(value)) return DEFAULT_VERIFY_TIMEOUTS;
+  const timeouts = value.map(Number).filter((entry) => Number.isFinite(entry) && entry > 0);
+  return timeouts.length ? timeouts : DEFAULT_VERIFY_TIMEOUTS;
+}
 const THEMES = ["system", "dark", "light"];
 const STYLES = ["lite", "glass"];
 const DNS_CHOICES = ["cloudflare", "google"];
@@ -48,7 +63,9 @@ class MeshController {
     this.failoverWindowMs = options.failoverWindowMs ?? 60000;
     this.failoverMax = options.failoverMax ?? 3;
     this.verifyAttempts = options.verifyAttempts ?? 3;
-    this.verifyDelayMs = options.verifyDelayMs ?? 400;
+    this.verifyDelayMs = options.verifyDelayMs ?? DEFAULT_VERIFY_DELAY_MS;
+    this.verifyTimeouts = normalizeVerifyTimeouts(options.verifyTimeouts);
+    this.healthFreshMs = options.healthFreshMs ?? DEFAULT_HEALTH_FRESH_MS;
     this.probeFailureLimit = options.probeFailureLimit ?? 3;
     this.tunnelProbeFailures = 0;
 
@@ -168,6 +185,13 @@ class MeshController {
     this.store.addLog(level, redact(message));
   }
 
+  // Connect phase timings. Off unless MESH_CONNECT_DEBUG=1, so the log tab
+  // stays quiet for everyone else.
+  _debugTiming(message) {
+    if (process.env.MESH_CONNECT_DEBUG !== "1") return;
+    this._log("info", message);
+  }
+
   _findNode(nodeId) {
     return this.store.state.nodes.find((node) => node.id === nodeId) || null;
   }
@@ -216,6 +240,17 @@ class MeshController {
       .filter((entry) => entry.health && entry.health.status === "online" && Number.isFinite(entry.health.latencyMs))
       .sort((a, b) => a.health.latencyMs - b.health.latencyMs || a.node.createdAt - b.node.createdAt);
     return candidates[0]?.node ?? null;
+  }
+
+  // A relay checked moments ago is still a valid answer for picking a target;
+  // anything older gets re-tested as before.
+  _healthFresh(nodeId, freshMs) {
+    if (!Number.isFinite(freshMs) || freshMs <= 0) return false;
+    const health = this.store.state.health[nodeId];
+    if (!health || health.status === "checking") return false;
+    const checked = health.lastChecked;
+    if (!Number.isFinite(checked)) return false;
+    return this.now() - checked < freshMs;
   }
 
   _stopMonitor() {
@@ -510,9 +545,17 @@ class MeshController {
     return this.snapshot();
   }
 
-  async _testAll() {
+  async _testAll(options = {}) {
     if (this.testingPromise) return this.testingPromise;
-    const nodes = this._relayNodes();
+    const all = this._relayNodes();
+    if (all.length === 0) return {};
+    // Connect picks from health it can trust: nodes checked within freshMs are
+    // reused as they are, and only the stale ones go back on the wire. Failover
+    // and the Test button pass no freshMs, so they always test everything.
+    const freshMs = options.freshMs;
+    const nodes = Number.isFinite(freshMs) && freshMs > 0
+      ? all.filter((node) => !this._healthFresh(node.id, freshMs))
+      : all;
     if (nodes.length === 0) return {};
     const state = this.store.state;
     for (const node of nodes) {
@@ -616,7 +659,7 @@ class MeshController {
       if (state.settings.smartRoute || !current) {
         // No relays means WARP straight away, no probe spam.
         if (this._relayNodes().length > 0) {
-          await this._testAll();
+          await this._testAll({ freshMs: this.healthFreshMs });
           target = this._fastestOnline();
         }
         target = target || this._warpNode();
@@ -640,9 +683,14 @@ class MeshController {
     let mismatchSeen = false;
     let actualCountry = null;
     for (let attempt = 0; attempt < this.verifyAttempts; attempt += 1) {
+      const timeoutMs = this.verifyTimeouts[Math.min(attempt, this.verifyTimeouts.length - 1)];
+      const stages = process.env.MESH_CONNECT_DEBUG === "1";
       try {
-        const probe = await this.socksProbe(this.engine.probePort, { timeoutMs: 6000 });
+        const probe = await this.socksProbe(this.engine.probePort, { timeoutMs, stages });
         if (probe) {
+          if (stages && probe.stages) {
+            this._debugTiming(`probe stages ${JSON.stringify(probe.stages)}`);
+          }
           if (!expectedCountry || probe.country === expectedCountry) return { probe, mismatchSeen: false, country: null };
           // Wrong-country exit doesn't count as a working WARP tunnel for this pick.
           // Keep trying.
@@ -683,6 +731,7 @@ class MeshController {
     this._log("info", `Connecting to ${node.name}...`);
     this._commit();
 
+    const startedAt = Date.now();
     let meta;
     let startError = null;
     try {
@@ -692,6 +741,7 @@ class MeshController {
         exitCountry: expectedCountry,
         proxyOnly: this.proxyOnly,
       });
+      this._debugTiming(`${node.name}: engine start ${Date.now() - startedAt}ms`);
     } catch (err) {
       startError = err;
       if (this.engine.usedPeer) {
@@ -699,6 +749,7 @@ class MeshController {
         const firstMessage = redact(err?.message || "The saved WARP gateway did not start.");
         this._log("warn", "Saved WARP gateway did not answer, scanning fresh.");
         this._log("warn", firstMessage);
+        const retryAt = Date.now();
         try {
           meta = await this.engine.start({
             node,
@@ -708,6 +759,7 @@ class MeshController {
             usePeer: false,
           });
           startError = null;
+          this._debugTiming(`${node.name}: engine start (fresh scan) ${Date.now() - retryAt}ms`);
         } catch (retryErr) {
           const freshMessage = redact(retryErr?.message || "Could not start the tunnel.");
           startError = new Error(`${firstMessage} Fresh scan: ${freshMessage}`);
@@ -735,13 +787,21 @@ class MeshController {
       return this.snapshot();
     }
 
+    const verifyAt = Date.now();
     const verification = await this._verifyTunnel(expectedCountry);
+    this._debugTiming(`${node.name}: tunnel verify ${Date.now() - verifyAt}ms`);
     const probe = verification.probe;
     if (!probe) {
       await this._safeStopEngine();
       const message = verification.mismatchSeen
         ? `Aether WARP exited in ${verification.country || "an unknown country"} instead of ${expectedCountry}.`
         : "The tunnel started but no traffic passed through it.";
+      // The tunnel came up but carried no traffic. Drop this relay's fresh
+      // health timestamp so the next smart-route connect re-tests it instead
+      // of trusting a stale "online" answer.
+      if (node.kind !== "warp" && state.health[node.id]) {
+        state.health[node.id].lastChecked = null;
+      }
       state.status = "error";
       state.traffic.status = "error";
       state.traffic.activeNodeId = null;
@@ -789,6 +849,7 @@ class MeshController {
       : (state.health[node.id]?.colo || probe.colo || null);
     this.tunnelProbeFailures = 0;
     if (options.resetFailover) this.failoverTimes = [];
+    this._debugTiming(`${node.name}: connected in ${Date.now() - startedAt}ms`);
     this._log("info", mode === "proxy" ? `Connected to ${node.name} in local proxy mode.` : `Connected to ${node.name}.`);
     this._commit();
     this._startMonitor();

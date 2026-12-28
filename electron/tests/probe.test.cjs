@@ -9,9 +9,8 @@ const net = require("node:net");
 const tls = require("node:tls");
 const { spawnSync } = require("node:child_process");
 
-const { parseTrace, socksProbe, DEFAULT_TIMEOUT_MS } = require("../lib/probe.cjs");
+const { parseTrace, socksProbe, DEFAULT_TIMEOUT_MS, TRACE_IP, TRACE_SERVERNAME, FALLBACK_HOST } = require("../lib/probe.cjs");
 
-const TRACE_HOST = "www.cloudflare.com";
 const TRACE_PORT = 443;
 const SOCKS_OK = Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
 
@@ -42,8 +41,8 @@ function generateTestCert() {
       [
         "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", keyPath, "-out", certPath, "-days", "1",
-        "-subj", `/CN=${TRACE_HOST}`,
-        "-addext", `subjectAltName=DNS:${TRACE_HOST}`,
+        "-subj", `/CN=${TRACE_SERVERNAME}`,
+        "-addext", `subjectAltName=DNS:${TRACE_SERVERNAME},DNS:${FALLBACK_HOST}`,
       ],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
@@ -108,7 +107,7 @@ async function startFakeSocks(t, opts = {}) {
       secure.on("data", (chunk) => {
         requestText += chunk.toString("latin1");
         if (requestText.includes("\r\n\r\n")) {
-          requests.push({ kind: "http", text: requestText });
+          requests.push({ kind: "http", text: requestText, servername: secure.servername });
           const out = typeof opts.httpResponse === "function"
             ? opts.httpResponse(requestText)
             : opts.httpResponse;
@@ -133,17 +132,39 @@ async function startFakeSocks(t, opts = {}) {
       }
       if (state === "connect") {
         if (buf.length < 5) return;
-        if (buf[0] !== 0x05 || buf[3] !== 0x03) { socket.destroy(); return; }
-        const hostLen = buf[4];
-        const total = 5 + hostLen + 2;
-        if (buf.length < total) return;
-        const host = buf.toString("ascii", 5, 5 + hostLen);
+        if (buf[0] !== 0x05) { socket.destroy(); return; }
+        const atyp = buf[3];
+        let total;
+        let host;
+        if (atyp === 0x01) {
+          if (buf.length < 10) return;
+          total = 10;
+          host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+        } else if (atyp === 0x03) {
+          const hostLen = buf[4];
+          total = 5 + hostLen + 2;
+          if (buf.length < total) return;
+          host = buf.toString("ascii", 5, 5 + hostLen);
+        } else if (atyp === 0x04) {
+          if (buf.length < 22) return;
+          total = 22;
+          host = buf.toString("hex", 4, 20);
+        } else {
+          socket.destroy();
+          return;
+        }
         const port = buf.readUInt16BE(total - 2);
         const extra = buf.subarray(total);
         buf = Buffer.alloc(0);
-        requests.push({ kind: "connect", host, port });
+        requests.push({ kind: "connect", host, port, atyp });
         state = "tunnel";
         socket.removeAllListeners("data");
+        // An exit that blocks 1.1.1.1: answer the IP CONNECT with SOCKS
+        // "host unreachable" so the probe has to try its fallback target.
+        if (opts.failIpConnect && atyp === 0x01) {
+          socket.write(Buffer.from([0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          return;
+        }
         if (opts.connectReply === "close") { socket.destroy(); return; }
         if (opts.connectReply === "hang") return;
         socket.write(opts.connectReply ?? SOCKS_OK);
@@ -170,18 +191,28 @@ async function startFakeSocks(t, opts = {}) {
   return { port: server.address().port, requests };
 }
 
-function assertHandshake(requests) {
+function assertHandshake(requests, options = {}) {
+  const host = options.host ?? TRACE_IP;
+  const hostHeader = options.hostHeader ?? TRACE_SERVERNAME;
+  const sni = options.sni ?? TRACE_SERVERNAME;
+  const connectCount = options.connectCount ?? 1;
   assert.deepEqual(
     requests.find((r) => r.kind === "greeting")?.bytes,
     Buffer.from([0x05, 0x01, 0x00]),
   );
-  const connect = requests.find((r) => r.kind === "connect");
-  assert.equal(connect?.host, TRACE_HOST);
-  assert.equal(connect?.port, TRACE_PORT);
-  const http = requests.find((r) => r.kind === "http")?.text ?? "";
-  assert.match(http, /^GET \/cdn-cgi\/trace HTTP\/1\.1\r\n/);
-  assert.match(http, /Host: www\.cloudflare\.com\r\n/i);
-  assert.match(http, /Connection: close\r\n/i);
+  const connects = requests.filter((r) => r.kind === "connect");
+  assert.equal(connects.length, connectCount);
+  const expectedAtyp = host === TRACE_IP ? 0x01 : 0x03;
+  assert.ok(
+    connects.some((c) => c.host === host && c.port === TRACE_PORT && c.atyp === expectedAtyp),
+    `expected a CONNECT to ${host}:${TRACE_PORT}, got ${JSON.stringify(connects)}`,
+  );
+  const http = requests.find((r) => r.kind === "http");
+  const text = http?.text ?? "";
+  assert.match(text, /^GET \/cdn-cgi\/trace HTTP\/1\.1\r\n/);
+  assert.match(text, new RegExp(`Host: ${hostHeader.replace(/\./g, "\\.")}\r\n`));
+  assert.match(text, /Connection: close\r\n/i);
+  assert.equal(http?.servername, sni);
 }
 
 test("parseTrace extracts loc and colo from Cloudflare trace text", () => {
@@ -231,6 +262,8 @@ test("socksProbe rejects a refused no-auth greeting", async (t) => {
     const { port, requests } = await startFakeSocks(t, { greetingReply });
     await assert.rejects(() => socksProbe(port, { timeoutMs: 1000 }), /refused the no-auth greeting/);
     assert.equal(requests.filter((r) => r.kind === "greeting").length, 1);
+    // A failure before the CONNECT is target-independent: no fallback attempt.
+    assert.equal(requests.filter((r) => r.kind === "connect").length, 0);
   }
 });
 
@@ -261,6 +294,45 @@ test("socksProbe rejects early connection closes", async (t) => {
 
   const beforeTls = await startFakeSocks(t, { closeAfterConnectReply: true });
   await assert.rejects(() => socksProbe(beforeTls.port, { timeoutMs: 2000 }));
+});
+
+test("socksProbe prefers the 1.1.1.1 target and falls back to the domain target", async (t) => {
+  const cert = generateTestCert();
+  t.after(() => {
+    if (cert) fs.rmSync(cert.dir, { recursive: true, force: true });
+  });
+  if (!cert) {
+    t.skip("openssl unavailable; skipping fallback subtests");
+    return;
+  }
+  const options = { ca: cert.cert, timeoutMs: 3000 };
+
+  // An exit that blocks 1.1.1.1 refuses the IP CONNECT, so the probe retries
+  // with the original domain target and still gets a real trace.
+  const blocked = await startFakeSocks(t, {
+    tlsContext: cert.secureContext,
+    failIpConnect: true,
+    httpResponse: httpResponse("200 OK", FULL_TRACE, { contentLength: true }),
+  });
+  const result = await socksProbe(blocked.port, options);
+  assert.equal(result.country, "DE");
+  assert.equal(result.colo, "FRA");
+  assert.deepEqual(
+    blocked.requests.filter((r) => r.kind === "connect").map((c) => [c.host, c.atyp]),
+    [[TRACE_IP, 0x01], [FALLBACK_HOST, 0x03]],
+  );
+  assertHandshake(blocked.requests, {
+    host: FALLBACK_HOST,
+    hostHeader: FALLBACK_HOST,
+    sni: FALLBACK_HOST,
+    connectCount: 2,
+  });
+
+  // A budget too small for the slow path reports the first failure instead of
+  // starting a second attempt it could never finish.
+  const tiny = await startFakeSocks(t, { failIpConnect: true });
+  await assert.rejects(() => socksProbe(tiny.port, { timeoutMs: 300 }), /CONNECT failed \(4\)/);
+  assert.equal(tiny.requests.filter((r) => r.kind === "connect").length, 1);
 });
 
 test("socksProbe rejects when the server accepts but never replies", async (t) => {
