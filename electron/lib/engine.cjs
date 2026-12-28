@@ -321,7 +321,8 @@ class Engine {
     let binary = sourceBinary;
     let canElevate = false;
     try {
-      canElevate = isTun && process.platform === "linux" && !options._elevated && this.linuxTun.canElevate();
+      // The helper knows which platform it's on; a fake one in tests can say yes anywhere.
+      canElevate = isTun && !options._elevated && this.linuxTun.canElevate();
     } catch { /* elevation probe is best effort */ }
     if (canElevate) {
       try {
