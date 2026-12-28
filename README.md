@@ -73,7 +73,7 @@ Download them from the Artifacts section of the run. These are unsigned test bui
 xattr -dr com.apple.quarantine "/Applications/Mesh VPN.app"
 ```
 
-TUN mode needs admin/root on Windows, macOS, and Linux; `MESH_PROXY_ONLY=1` works without elevation.
+TUN mode needs admin/root on Windows and macOS. On Linux you don't run the app as root: the first TUN connect asks once for the admin password (polkit) and gives a copy of sing-box in the app data dir `CAP_NET_ADMIN`, then retries by itself. Cancel the prompt or have your home filesystem mounted nosuid (capabilities don't apply there) and you get a `Tunnel needs admin rights...` error with the setup detail. `MESH_PROXY_ONLY=1` works without elevation on all three.
 
 ## Android
 
@@ -162,7 +162,7 @@ The Worker subscription endpoint (`GET /sub?token=...`) returns base64 text with
 | Command | What it covers | Current result |
 |---|---|---|
 | `npm run build:ui` | TypeScript check + Vite production build | passes locally |
-| `npm run test:desktop` | Desktop node parsing, engine config, controller, probe, store, redaction | 110 tests pass |
+| `npm run test:desktop` | Desktop node parsing, engine config, controller, probe, store, redaction, Linux TUN setup | 122 tests pass |
 | `cd worker && npm test` | Worker unit tests (config, landing, sub, vless header parsing, split-frame pumping) | 22 tests pass |
 | `cd worker && npm run test:e2e` | Real wrangler dev + sing-box end-to-end (needs `resources/bin/sing-box`) | passes locally when core is present |
 | `cd worker && npm run typecheck` | Worker TypeScript check | passes locally |

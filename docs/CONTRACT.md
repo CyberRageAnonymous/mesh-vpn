@@ -265,6 +265,14 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
   controller start wait is 120s so the pinned-then-fresh fallback fits. Desktop
   auto-connect starts 50ms after `did-finish-load`. On stop kill Aether and keep the
   identity files and helper state.
+- Classify start failures from a snapshot taken before stop. Desktop stop() SIGTERMs
+  Aether, so stopping first and reading the exits afterwards blames Aether for a core
+  failure: that was how a sing-box `TUNSETIFF: operation not permitted` came out as
+  `Aether WARP stopped before the tunnel was ready (SIGTERM)`. Snapshot core and Aether
+  exit state before stop, report a core/TUN failure as the core/TUN error, keep a real
+  Aether early-exit code as its own error, and only call a readiness timeout "did not
+  start in time". A core/TUN failure never triggers the pinned-gateway fresh-scan retry
+  above; only Aether-side failures do.
 - If Aether exits or its listener disappears while live, treat it as an engine drop and
   follow the failover rules below. Parse Aether's exit-location log line
   (`gool exit: <ip>, <CC> via <COLO>` or `masque exit: <ip>, <CC> via <COLO>`) and set `traffic.colo` and `traffic.country` while
@@ -371,6 +379,17 @@ vless://<uuid>@<address>:<port>?encryption=none&security=tls&sni=<sni>&fp=chrome
     `{ network: "udp", action: "reject" }` because the Worker is TCP-only (so QUIC fails
     fast and apps fall back to TCP), and every mode adds `{ ip_version: 6, action: "reject" }`
     because the TUN is IPv4-only; IPv6 literals must not leak or blackhole.
+  - Linux TUN permissions: when the app isn't root and sing-box hits a TUN permission
+    error on a TUN-mode connect (e.g. `TUNSETIFF: operation not permitted`), show one
+    polkit/pkexec prompt, copy the bundled sing-box to `<dataDir>/bin/sing-box`
+    (chmod 755), run `setcap cap_net_admin+ep` on just that copy, and store a
+    `<dataDir>/bin/sing-box.src` marker holding the source sha256 so an app/core update
+    prompts again. Stop the failed Aether attempt cleanly, then retry the connect
+    automatically with the capable copy. The GUI never runs as root. If the prompt is
+    cancelled/unavailable, or the home filesystem is mounted nosuid so the capability
+    doesn't take, the error is `Tunnel needs admin rights...` plus the setup failure
+    detail; `MESH_PROXY_ONLY=1` still works without elevation, a manual root run still
+    works, and a binary that already has the capability needs no prompt.
   - Android uses Xray-core (`libv2ray.aar`) + hev-socks5-tunnel in `VpnService`. WARP
     runs `libaether.so` from `applicationInfo.nativeLibraryDir` with the same flags plus
     `--native-lib-dir <nativeLibraryDir>` (`--masque` for IR, otherwise `--gool`, then

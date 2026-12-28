@@ -471,3 +471,228 @@ test("Engine start rejects an unsupported WARP exit country", async () => {
     /WARP exit country must be one of NL, GB, FI, US, IR, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
   );
 });
+
+function writeScript(dir, name, body) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, body, { mode: 0o755 });
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+const TUN_DENIED_CORE = `#!/bin/sh
+echo 'FATAL: start service: start inbound: start inbound/tun[tun-in]: configure tun interface: open tun: TUNSETIFF: operation not permitted' >&2
+exit 1
+`;
+
+const FAKE_CORE_SERVER = `#!/usr/bin/env node
+const fs = require("node:fs");
+const http = require("node:http");
+const args = process.argv.slice(2);
+const config = JSON.parse(fs.readFileSync(args[args.indexOf("-c") + 1], "utf8"));
+const port = Number(config.experimental.clash_api.external_controller.split(":")[1]);
+const marker = process.env.MESH_FAKE_CORE_MARKER;
+if (marker) fs.writeFileSync(marker, process.argv[1]);
+const server = http.createServer((req, res) => {
+  if (req.url === "/version" || req.url === "/connections") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ version: "1.14.11", uploadTotal: 0, downloadTotal: 0 }));
+  } else {
+    res.writeHead(404);
+    res.end();
+  }
+});
+server.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => process.exit(0));
+`;
+
+const AETHER_ALIVE = `#!/bin/sh
+exec sleep 5
+`;
+
+const AETHER_EXIT_3 = `#!/bin/sh
+echo "aether failed to start" >&2
+exit 3
+`;
+
+function fakeLinuxTun(overrides = {}) {
+  return {
+    canElevate: () => false,
+    preparedBinary: () => null,
+    prepareTunBinary: async () => null,
+    ...overrides,
+  };
+}
+
+test("TUNSETIFF failure reports admin rights instead of Aether SIGTERM", { skip: process.platform === "win32" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-tun-perm-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir);
+  const singBox = writeScript(binDir, "sing-box", TUN_DENIED_CORE);
+  const aether = writeScript(binDir, "aether", AETHER_ALIVE);
+  withEnv(t, "MESH_SINGBOX_PATH", singBox);
+  withEnv(t, "MESH_AETHER_PATH", aether);
+  const engine = new Engine({ dataDir: dir, linuxTun: fakeLinuxTun() });
+  t.after(() => engine.stop());
+
+  await assert.rejects(
+    () => engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: false, clashPort: 19091 }),
+    (err) => {
+      assert.match(err.message, /Tunnel needs admin rights/);
+      assert.match(err.message, /TUNSETIFF/);
+      assert.doesNotMatch(err.message, /SIGTERM/);
+      assert.doesNotMatch(err.message, /stopped before the tunnel was ready/);
+      return true;
+    },
+  );
+  assert.equal(engine.usedPeer, false);
+  assert.equal(engine.child, null);
+  assert.equal(engine.aetherChild, null);
+});
+
+test("Linux TUN elevation retries with the prepared core binary", { skip: process.platform === "win32" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-tun-elev-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = writeScript(dir, "sing-box", TUN_DENIED_CORE);
+  const prepared = writeScript(dir, "sing-box-prepared", FAKE_CORE_SERVER);
+  const marker = path.join(dir, "core-marker.txt");
+  withEnv(t, "MESH_SINGBOX_PATH", source);
+  withEnv(t, "MESH_FAKE_CORE_MARKER", marker);
+  let prepareCalls = 0;
+  const engine = new Engine({
+    dataDir: dir,
+    linuxTun: fakeLinuxTun({
+      canElevate: () => true,
+      prepareTunBinary: async ({ source: src, dataDir }) => {
+        prepareCalls += 1;
+        assert.equal(src, source);
+        assert.equal(dataDir, dir);
+        return prepared;
+      },
+    }),
+  });
+  t.after(() => engine.stop());
+
+  const meta = await engine.start({ node, settings: {}, proxyOnly: false, clashPort: 19092 });
+  assert.equal(meta.mode, "tun");
+  assert.equal(prepareCalls, 1);
+  assert.equal(fs.readFileSync(marker, "utf8"), prepared);
+  assert.equal(engine.isRunning(), true);
+});
+
+test("Failed TUN elevation reports admin rights and the setup failure", { skip: process.platform === "win32" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-tun-cancel-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir);
+  const singBox = writeScript(binDir, "sing-box", TUN_DENIED_CORE);
+  const aether = writeScript(binDir, "aether", AETHER_ALIVE);
+  withEnv(t, "MESH_SINGBOX_PATH", singBox);
+  withEnv(t, "MESH_AETHER_PATH", aether);
+  let prepareCalls = 0;
+  const engine = new Engine({
+    dataDir: dir,
+    linuxTun: fakeLinuxTun({
+      canElevate: () => true,
+      prepareTunBinary: async () => {
+        prepareCalls += 1;
+        throw new Error("Permission prompt was dismissed.");
+      },
+    }),
+  });
+  t.after(() => engine.stop());
+
+  await assert.rejects(
+    () => engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: false, clashPort: 19093 }),
+    (err) => {
+      assert.match(err.message, /Tunnel needs admin rights/);
+      assert.match(err.message, /Permission prompt was dismissed/);
+      assert.doesNotMatch(err.message, /SIGTERM/);
+      return true;
+    },
+  );
+  assert.equal(engine.usedPeer, false);
+  assert.equal(prepareCalls, 1);
+  assert.equal(engine.child, null);
+  assert.equal(engine.aetherChild, null);
+});
+
+test("Prepared TUN binary found on first try skips elevation", { skip: process.platform === "win32" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-tun-ready-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = writeScript(dir, "sing-box", TUN_DENIED_CORE);
+  const prepared = writeScript(dir, "sing-box-prepared", FAKE_CORE_SERVER);
+  const marker = path.join(dir, "core-marker.txt");
+  withEnv(t, "MESH_SINGBOX_PATH", source);
+  withEnv(t, "MESH_FAKE_CORE_MARKER", marker);
+  let prepareCalls = 0;
+  const engine = new Engine({
+    dataDir: dir,
+    linuxTun: fakeLinuxTun({
+      canElevate: () => true,
+      preparedBinary: (src, dataDir) => {
+        assert.equal(src, source);
+        assert.equal(dataDir, dir);
+        return prepared;
+      },
+      prepareTunBinary: async () => {
+        prepareCalls += 1;
+        return prepared;
+      },
+    }),
+  });
+  t.after(() => engine.stop());
+
+  const meta = await engine.start({ node, settings: {}, proxyOnly: false, clashPort: 19094 });
+  assert.equal(meta.mode, "tun");
+  assert.equal(prepareCalls, 0);
+  assert.equal(fs.readFileSync(marker, "utf8"), prepared);
+});
+
+test("Aether early exit reports its own exit code, not SIGTERM", { skip: process.platform === "win32" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-aether-exit-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir);
+  const singBox = writeScript(binDir, "sing-box", FAKE_CORE_SERVER);
+  const aether = writeScript(binDir, "aether", AETHER_EXIT_3);
+  withEnv(t, "MESH_SINGBOX_PATH", singBox);
+  withEnv(t, "MESH_AETHER_PATH", aether);
+  const engine = new Engine({ dataDir: dir, linuxTun: fakeLinuxTun() });
+  t.after(() => engine.stop());
+
+  await assert.rejects(
+    () => engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: false, clashPort: 19095 }),
+    (err) => {
+      assert.match(err.message, /Aether WARP stopped before the tunnel was ready \(exit 3\)/);
+      assert.doesNotMatch(err.message, /SIGTERM/);
+      return true;
+    },
+  );
+  assert.equal(engine.child, null);
+  assert.equal(engine.aetherChild, null);
+});
+
+test("WARP timeout with Aether alive reports did not start in time", { skip: process.platform === "win32" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-aether-timeout-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir);
+  const singBox = writeScript(binDir, "sing-box", FAKE_CORE_SERVER);
+  const aether = writeScript(binDir, "aether", AETHER_ALIVE);
+  withEnv(t, "MESH_SINGBOX_PATH", singBox);
+  withEnv(t, "MESH_AETHER_PATH", aether);
+  const engine = new Engine({ dataDir: dir, warpReadyTimeoutMs: 1500, linuxTun: fakeLinuxTun() });
+  t.after(() => engine.stop());
+
+  await assert.rejects(
+    () => engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: false, clashPort: 19096 }),
+    (err) => {
+      assert.match(err.message, /Aether WARP did not start in time/);
+      assert.doesNotMatch(err.message, /SIGTERM/);
+      return true;
+    },
+  );
+  assert.equal(engine.child, null);
+  assert.equal(engine.aetherChild, null);
+});

@@ -296,6 +296,10 @@ class Engine {
     this.lastPollAt = 0;
     this.apiFailures = 0;
     this.meta = null;
+    this.linuxTun = options.linuxTun || require("./linux-tun.cjs");
+    this.readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
+    this.warpReadyTimeoutMs = options.warpReadyTimeoutMs ?? WARP_READY_TIMEOUT_MS;
+    this.peerReadyTimeoutMs = options.peerReadyTimeoutMs ?? PEER_READY_TIMEOUT_MS;
   }
 
   isRunning() {
@@ -312,7 +316,19 @@ class Engine {
     if (warp && !isWarpCountry(exitCountry)) throw new Error(WARP_COUNTRY_ERROR);
     await this.stop();
     this._timing(`stop ${Date.now() - mark}ms`);
-    const binary = findBinary();
+    const isTun = !(proxyOnly ?? proxyOnlyMode());
+    const sourceBinary = options._binary || findBinary();
+    let binary = sourceBinary;
+    let canElevate = false;
+    try {
+      canElevate = isTun && process.platform === "linux" && !options._elevated && this.linuxTun.canElevate();
+    } catch { /* elevation probe is best effort */ }
+    if (canElevate) {
+      try {
+        const prepared = this.linuxTun.preparedBinary(sourceBinary, this.dataDir);
+        if (prepared) binary = prepared;
+      } catch { /* ignore prepared-binary check errors */ }
+    }
     const aetherBinary = warp ? findAetherBinary() : null;
     const psiphonBin = warp && usesPsiphon(exitCountry) ? findPsiphonBinary(aetherBinary) : null;
     // Pin the saved gateway for IR and NAT64 exits only, and only when it was
@@ -426,12 +442,13 @@ class Engine {
     });
 
     let exited = false;
-    exitPromise.then(() => { exited = true; });
+    let coreExitInfo = null;
+    exitPromise.then((result) => { exited = true; coreExitInfo = result; });
     this._timing(`spawned ${Date.now() - mark}ms`);
 
     const apiUrl = (endpoint) => `http://127.0.0.1:${config.experimental.clash_api.external_controller.split(":")[1]}${endpoint}`;
     const headers = { Authorization: `Bearer ${config.experimental.clash_api.secret}`, "User-Agent": USER_AGENT };
-    const deadline = Date.now() + (warp ? (peer ? PEER_READY_TIMEOUT_MS : WARP_READY_TIMEOUT_MS) : READY_TIMEOUT_MS);
+    const deadline = Date.now() + (warp ? (peer ? this.peerReadyTimeoutMs : this.warpReadyTimeoutMs) : this.readyTimeoutMs);
     let coreReady = false;
     let socksReady = !warp;
 
@@ -463,28 +480,65 @@ class Engine {
     }
 
     if (!coreReady || !socksReady) {
-      // Read the tail before stop() clears it, so the error says why startup failed.
+      // Snapshot before stop() clears the buffers and kills our children, so our
+      // own SIGTERM never looks like Aether dying before ready.
+      const coreExited = exited;
+      const coreExit = coreExitInfo;
+      const coreSpawnError = spawnError;
+      const coreLogs = this.logBuffer;
+      const aetherDied = warp && (aetherExited || Boolean(aetherSpawnError));
+      const aetherExit = aetherExitInfo;
+      const aetherSpawn = aetherSpawnError;
+      const coreWasReady = coreReady;
+      const socksWasReady = socksReady;
       const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 350);
+      const coreDetail = aetherLogTail(this.logBuffer, 350);
+      const permissionError = /permission|operation not permitted|access is denied|administrator|requires elevation|TUNSETIFF|eperm/i.test(
+        `${coreLogs}\n${coreSpawnError?.message || ""}`,
+      );
       await this.stop();
+
       // Only a pinned Aether failure should trigger the fresh-scan retry.
       const aetherFailed =
-        warp && !exited && !spawnError && (aetherExited || aetherSpawnError || (coreReady && !socksReady));
+        warp && !coreExited && !coreSpawnError && (aetherDied || (coreWasReady && !socksWasReady));
       if (!aetherFailed) this.usedPeer = false;
-      if (aetherExited || aetherSpawnError) {
-        const code = aetherExitInfo
-          ? (aetherExitInfo.code === null ? aetherExitInfo.signal : `exit ${aetherExitInfo.code}`)
-          : (aetherSpawnError?.message || "did not start");
+
+      let setupFailure = null;
+      if (isTun && permissionError && canElevate) {
+        this.emitLog("info", "Tunnel needs admin rights once. Approve the prompt to give the bundled core TUN access.");
+        try {
+          const prepared = await this.linuxTun.prepareTunBinary({ source: sourceBinary, dataDir: this.dataDir });
+          if (prepared) return this.start({ ...options, _binary: prepared, _elevated: true });
+        } catch (err) {
+          const firstLine = redact(String(err?.message || err || "setup failed").split(/\r?\n/)[0]).trim();
+          setupFailure = firstLine;
+          this.emitLog("warn", `TUN permission setup did not finish: ${firstLine}`);
+        }
+      }
+
+      if (coreSpawnError && !permissionError) {
+        throw new Error(`Could not start tunnel: ${redact(coreSpawnError.message || "core did not start")}`);
+      }
+      if (isTun && permissionError) {
+        const parts = [];
+        if (detail) parts.push(detail);
+        if (setupFailure) parts.push(`TUN permission setup did not finish: ${setupFailure}`);
+        throw new Error(`Tunnel needs admin rights. Run Mesh VPN as administrator/root, or use proxy-only mode for testing.${parts.length ? ` (${parts.join("; ")})` : ""}`);
+      }
+      if (coreExited) {
+        const code = coreExit ? (coreExit.code === null ? coreExit.signal : `exit ${coreExit.code}`) : null;
+        throw new Error(`Could not start tunnel: ${coreDetail || "core exited before it was ready"}${code ? ` (${code})` : ""}`);
+      }
+      if (warp && aetherDied) {
+        const code = aetherExit
+          ? (aetherExit.code === null ? aetherExit.signal : `exit ${aetherExit.code}`)
+          : (aetherSpawn?.message || "did not start");
         throw new Error(redact(`Aether WARP stopped before the tunnel was ready (${code}).${detail ? ` ${detail}` : ""}`));
       }
-      if (warp && coreReady && !socksReady) {
+      if (warp && coreWasReady && !socksWasReady) {
         throw new Error(redact(`Aether WARP did not start in time.${detail ? ` ${detail}` : ""}`));
       }
-      const isTun = !(proxyOnly ?? proxyOnlyMode());
-      const permissionError = /permission|operation not permitted|access is denied|administrator|tun\b|eperm/i.test(detail);
-      if (isTun && (permissionError || exited)) {
-        throw new Error(`Tunnel needs admin rights. Run Mesh VPN as administrator/root, or use proxy-only mode for testing.${detail ? ` (${detail})` : ""}`);
-      }
-      throw new Error(`Could not start tunnel: ${detail || spawnError?.message || "engine did not become ready in time"}`);
+      throw new Error(`Could not start tunnel: ${redact(detail || "engine did not become ready in time")}`);
     }
 
     this.ready = true;
