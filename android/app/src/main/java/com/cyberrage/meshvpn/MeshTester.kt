@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 
 // Relay health checks. I hit https://host:port/health?probe=1 with a 6s
-// timeout and treat only HTTP 200 + {"ok":true} as online.
+// timeout and treat only a 2xx answer with {"ok":true} as online.
 
 const val PROBE_TIMEOUT_MS = 6000L
 const val PROBE_CONCURRENCY = 8
@@ -61,7 +61,8 @@ private fun readBodyLimited(connection: HttpsURLConnection, maxChars: Int = 16 *
     }
 }
 
-fun probeNode(node: MeshNode): NodeHealth {
+fun probeNode(node: MeshNode, cancelled: () -> Boolean = { false }): NodeHealth {
+    if (cancelled()) return NodeHealth.unknown(node.id)
     val start = System.nanoTime()
     var connection: HttpsURLConnection? = null
     try {
@@ -118,6 +119,7 @@ fun probeNode(node: MeshNode): NodeHealth {
 fun probeNodesIncrementally(
     nodes: List<MeshNode>,
     onResult: (NodeHealth) -> Unit,
+    cancelled: () -> Boolean = { false },
 ): Map<String, NodeHealth> {
     val results = ConcurrentHashMap<String, NodeHealth>()
     if (nodes.isEmpty()) return results
@@ -127,11 +129,13 @@ fun probeNodesIncrementally(
     }
     for (node in nodes) {
         pool.execute {
+            if (cancelled()) return@execute
             val health = try {
-                probeNode(node)
+                probeNode(node, cancelled)
             } catch (err: Throwable) {
                 offline(node.id, redact(err.message ?: "Health check failed."))
             }
+            if (cancelled() || health.status == "unknown") return@execute
             results[health.nodeId] = health
             queue.offer(health)
         }
@@ -139,6 +143,7 @@ fun probeNodesIncrementally(
     try {
         var remaining = nodes.size
         while (remaining > 0) {
+            if (cancelled()) break
             val health = try {
                 queue.poll(500, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
@@ -154,14 +159,16 @@ fun probeNodesIncrementally(
             onResult(health)
         }
     } finally {
-        pool.shutdown()
+        pool.shutdownNow()
     }
-    // Any node left without a result gets an offline entry.
-    for (node in nodes) {
-        if (!results.containsKey(node.id)) {
-            val health = offline(node.id, "Health check failed.")
-            results[node.id] = health
-            onResult(health)
+    // Any node left without a result gets an offline entry (unless cancelled).
+    if (!cancelled()) {
+        for (node in nodes) {
+            if (!results.containsKey(node.id)) {
+                val health = offline(node.id, "Health check failed.")
+                results[node.id] = health
+                onResult(health)
+            }
         }
     }
     return results

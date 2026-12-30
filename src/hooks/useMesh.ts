@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge, isMeshState } from "../bridge";
 import type {
   AddNodesParams,
+  ConnectionStatus,
   MeshState,
   Settings,
   ToastItem,
@@ -29,6 +30,9 @@ export interface MeshActions {
   copyText: (text: string, successMessage?: string) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
   isPending: (method: string) => boolean;
+  // Status the UI should render: host truth, overridden for a moment by the
+  // optimistic label a tap sets before the host answers.
+  uiStatus: ConnectionStatus;
   pushToast: (message: string, tone?: ToastTone) => void;
   dismissToast: (id: string) => void;
 }
@@ -39,6 +43,37 @@ export function useMesh() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [pending, setPending] = useState<Record<string, boolean>>({});
   const toastTimers = useRef<Map<string, number>>(new Map());
+
+  // Optimistic status: the host's reply can lag a tap by a round trip, so the
+  // button flips to "Connecting"/"Disconnecting" right away. The host state
+  // clears it as soon as it reports a different status; a timer is the
+  // backstop if no state ever arrives.
+  const [optimistic, setOptimistic] = useState<ConnectionStatus | null>(null);
+  const optimisticRef = useRef<ConnectionStatus | null>(null);
+  const optimisticTimer = useRef<number | null>(null);
+
+  const clearOptimistic = useCallback(() => {
+    if (optimisticTimer.current !== null) {
+      window.clearTimeout(optimisticTimer.current);
+      optimisticTimer.current = null;
+    }
+    optimisticRef.current = null;
+    setOptimistic(null);
+  }, []);
+
+  const setOptimisticStatus = useCallback(
+    (next: ConnectionStatus, ttlMs = 6000) => {
+      if (optimisticTimer.current !== null) window.clearTimeout(optimisticTimer.current);
+      optimisticRef.current = next;
+      setOptimistic(next);
+      optimisticTimer.current = window.setTimeout(() => {
+        optimisticTimer.current = null;
+        optimisticRef.current = null;
+        setOptimistic(null);
+      }, ttlMs);
+    },
+    [],
+  );
 
   const pushToast = useCallback((message: string, tone: ToastTone = "info") => {
     toastSeq += 1;
@@ -67,20 +102,32 @@ export function useMesh() {
   const queuedState = useRef<MeshState | null>(null);
   const stateFrame = useRef<number | null>(null);
 
-  const applyState = useCallback((next: MeshState) => {
-    queuedState.current = next;
-    if (stateFrame.current !== null) return;
-    stateFrame.current = window.requestAnimationFrame(() => {
-      stateFrame.current = null;
-      const latest = queuedState.current;
-      queuedState.current = null;
-      if (!latest) return;
-      const json = JSON.stringify(latest);
-      if (json === lastStateJson.current) return;
-      lastStateJson.current = json;
-      setState(latest);
-    });
-  }, []);
+  const applyState = useCallback(
+    (next: MeshState) => {
+      queuedState.current = next;
+      if (stateFrame.current !== null) return;
+      stateFrame.current = window.requestAnimationFrame(() => {
+        stateFrame.current = null;
+        const latest = queuedState.current;
+        queuedState.current = null;
+        if (!latest) return;
+        const json = JSON.stringify(latest);
+        if (json === lastStateJson.current) return;
+        lastStateJson.current = json;
+        // The host owns the truth: drop the optimistic label once its status
+        // settles. Stale connected/connecting pushes can't overwrite a pending
+        // teardown, so the button stays off while the host cleans up.
+        const optimistic = optimisticRef.current;
+        if (optimistic === "disconnecting") {
+          if (latest.status === "disconnected" || latest.status === "error") clearOptimistic();
+        } else if (optimistic !== null && latest.status !== optimistic) {
+          clearOptimistic();
+        }
+        setState(latest);
+      });
+    },
+    [clearOptimistic],
+  );
 
   // Host events: state pushes and optional host toasts.
   useEffect(() => {
@@ -102,6 +149,7 @@ export function useMesh() {
     return () => {
       timers.forEach((t) => window.clearTimeout(t));
       if (stateFrame.current !== null) window.cancelAnimationFrame(stateFrame.current);
+      if (optimisticTimer.current !== null) window.clearTimeout(optimisticTimer.current);
     };
   }, []);
 
@@ -141,30 +189,44 @@ export function useMesh() {
 
   const connect = useCallback(
     async (nodeId?: string) => {
+      // Flip the label before the round trip so a tap never feels dead.
+      setOptimisticStatus("connecting");
       const result = await invoke<MeshState>("connect", nodeId ? { nodeId } : {});
+      // No reply means no state push is coming; fall back to host truth.
+      if (result === null) clearOptimistic();
       return result !== null;
     },
-    [invoke],
+    [clearOptimistic, invoke, setOptimisticStatus],
   );
 
   const disconnect = useCallback(async () => {
+    setOptimisticStatus("disconnecting");
     const result = await invoke<MeshState>("disconnect");
+    if (result === null) clearOptimistic();
     return result !== null;
-  }, [invoke]);
+  }, [clearOptimistic, invoke, setOptimisticStatus]);
 
   const togglePower = useCallback(async () => {
-    // Guard against double taps while an RPC is in flight.
-    if (pending.connect || pending.disconnect) return;
-    const status = state?.status;
+    const status = optimisticRef.current ?? state?.status ?? "disconnected";
+
+    // Already tearing down: one press is enough until the host reports back.
+    if (status === "disconnecting") return;
+
+    // Connected or connecting always tears down — even while the connect RPC
+    // is still in flight, so a press cancels a connection attempt.
     if (status === "connected" || status === "connecting") {
       await disconnect();
-    } else if (status === "disconnected" || status === "error") {
-      if ((state?.nodes.length ?? 0) === 0) {
-        pushToast("Add a relay first.", "error");
-        return;
-      }
-      await connect();
+      return;
     }
+
+    // Idle/error: start a connection, but never fire a second one on top of a
+    // connect that is already on the wire.
+    if (pending.connect || pending.disconnect) return;
+    if ((state?.nodes.length ?? 0) === 0) {
+      pushToast("Add a relay first.", "error");
+      return;
+    }
+    await connect();
   }, [connect, disconnect, pending.connect, pending.disconnect, pushToast, state?.nodes.length, state?.status]);
 
   const selectNode = useCallback(
@@ -238,6 +300,9 @@ export function useMesh() {
 
   const isPending = useCallback((method: string) => pending[method] === true, [pending]);
 
+  // What the screens render: host truth, unless a tap just promised a change.
+  const uiStatus = optimistic ?? state?.status ?? "disconnected";
+
   const actions: MeshActions = {
     refresh,
     connect,
@@ -254,9 +319,10 @@ export function useMesh() {
     copyText,
     openExternal,
     isPending,
+    uiStatus,
     pushToast,
     dismissToast,
   };
 
-  return { state, bootError, toasts, pending, actions };
+  return { state, bootError, toasts, pending, uiStatus, actions };
 }

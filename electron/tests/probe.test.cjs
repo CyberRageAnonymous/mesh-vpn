@@ -9,7 +9,15 @@ const net = require("node:net");
 const tls = require("node:tls");
 const { spawnSync } = require("node:child_process");
 
-const { parseTrace, socksProbe, DEFAULT_TIMEOUT_MS, TRACE_IP, TRACE_SERVERNAME, FALLBACK_HOST } = require("../lib/probe.cjs");
+const {
+  parseTrace,
+  socksProbe,
+  DEFAULT_TIMEOUT_MS,
+  TRACE_IP,
+  TRACE_SERVERNAME,
+  FALLBACK_HOST,
+  CONNECTIVITY_HOST,
+} = require("../lib/probe.cjs");
 
 const TRACE_PORT = 443;
 const SOCKS_OK = Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
@@ -42,7 +50,7 @@ function generateTestCert() {
         "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", keyPath, "-out", certPath, "-days", "1",
         "-subj", `/CN=${TRACE_SERVERNAME}`,
-        "-addext", `subjectAltName=DNS:${TRACE_SERVERNAME},DNS:${FALLBACK_HOST}`,
+        "-addext", `subjectAltName=DNS:${TRACE_SERVERNAME},DNS:${FALLBACK_HOST},DNS:${CONNECTIVITY_HOST}`,
       ],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
@@ -429,6 +437,44 @@ test("socksProbe TLS success and HTTP response handling", async (t) => {
     assert.equal(secondResult.country, "NL");
     assert.equal(secondResult.colo, "AMS");
     assertHandshake(second.requests);
+  });
+
+
+  await t.test("connectivity mode dials Google by name and accepts a 204", async (t) => {
+    const { port, requests } = await startFakeSocks(t, {
+      tlsContext: cert.secureContext,
+      httpResponse: httpResponse("204 No Content", "", { contentLength: true }),
+    });
+    const result = await socksProbe(port, { mode: "connectivity", ca: cert.cert, timeoutMs: 3000 });
+    assert.equal(result.country, null);
+    assert.equal(result.colo, null);
+    assert.equal(typeof result.pingMs, "number");
+    assert.ok(Number.isFinite(result.pingMs) && result.pingMs >= 0);
+    const connects = requests.filter((r) => r.kind === "connect");
+    assert.deepEqual(connects.map((c) => [c.host, c.port, c.atyp]), [[CONNECTIVITY_HOST, TRACE_PORT, 0x03]]);
+    const http = requests.find((r) => r.kind === "http");
+    assert.match(http.text, /^GET \/generate_204 HTTP\/1\.1\r\n/);
+    assert.match(http.text, new RegExp(`Host: ${CONNECTIVITY_HOST.replace(/\./g, "\\.")}\r\n`));
+    assert.equal(http.servername, CONNECTIVITY_HOST);
+  });
+
+  await t.test("connectivity mode accepts a 200 and rejects other statuses", async (t) => {
+    const ok = await startFakeSocks(t, {
+      tlsContext: cert.secureContext,
+      httpResponse: httpResponse("200 OK", "", { contentLength: true }),
+    });
+    const result = await socksProbe(ok.port, { mode: "connectivity", ca: cert.cert, timeoutMs: 3000 });
+    assert.equal(result.country, null);
+    assert.equal(result.colo, null);
+
+    const bad = await startFakeSocks(t, {
+      tlsContext: cert.secureContext,
+      httpResponse: httpResponse("403 Forbidden", "nope", { contentLength: true }),
+    });
+    await assert.rejects(
+      () => socksProbe(bad.port, { mode: "connectivity", ca: cert.cert, timeoutMs: 3000 }),
+      /connectivity check returned HTTP 403/,
+    );
   });
 
   await t.test("non-200 HTTP response rejects", async (t) => {

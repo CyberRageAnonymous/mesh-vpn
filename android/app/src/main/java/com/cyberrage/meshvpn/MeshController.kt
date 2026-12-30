@@ -28,7 +28,11 @@ interface VpnConsentHost {
 // All Android state lives here, mutated on one worker thread, so no locks
 // needed. Keeps Android close to the desktop controller.
 class MeshController(private val app: Application) : EngineBus.Listener {
-    private data class EngineStartResult(val ok: Boolean, val message: String?)
+    private data class EngineStartResult(
+        val ok: Boolean,
+        val message: String? = null,
+        val cancelled: Boolean = false,
+    )
 
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "mesh-controller").apply { isDaemon = true }
@@ -49,11 +53,30 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     @Volatile
     private var consentHost: VpnConsentHost? = null
 
+    // Disconnect can arrive while the worker is blocked in a connect or a
+    // tunnel start. I flag the wait loops and stop the service from the caller
+    // thread so the UI cancels right away instead of waiting behind the queue.
+    @Volatile
+    private var connectBusy = false
+
+    @Volatile
+    private var starting = false
+
+    @Volatile
+    private var failoverScanning = false
+
+    @Volatile
+    private var cancelRequested = false
+
     private var engineReady = false
     private val engineLock = Any()
     private var serviceActive = false
     private var pendingStart: CompletableFuture<EngineStartResult>? = null
     private var pendingStop: CompletableFuture<Boolean>? = null
+    private var startTokenSeq = 0L
+    private var pendingStartToken = 0L
+    private var pendingStopToken = 0L
+    private var serviceStartToken = 0L
 
     private val monitorMs = 30_000L
     private val failoverWindowMs = 60_000L
@@ -108,12 +131,39 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         val id = request.opt("id")?.toString() ?: ""
         val method = request.optString("method", "")
         val params = request.optJSONObject("params") ?: JSONObject()
+
+        if (method == "connect") {
+            if (connectBusy || starting || failoverScanning) {
+                try {
+                    respond(id, "{\"ok\":true,\"result\":$stateJsonCache}")
+                } catch (_: Throwable) {
+                }
+                return
+            }
+            connectBusy = true
+            cancelRequested = false
+        } else if (method == "disconnect") {
+            cancelRequested = true
+            // I wake the service right now so a blocked start or a monitor
+            // probe can't keep the tunnel up; the queued disconnect cleans up.
+            try {
+                MeshVpnService.requestStop()
+            } catch (_: Throwable) {
+            }
+        }
+
         worker.execute {
+            val isConnect = method == "connect"
             val response = try {
                 val result = handle(method, params)
                 JSONObject().put("ok", true).put("result", result).toString()
             } catch (err: Throwable) {
                 errorJson(errorMessage(err))
+            } finally {
+                if (isConnect) {
+                    connectBusy = false
+                    if (!starting) cancelRequested = false
+                }
             }
             try {
                 respond(id, response)
@@ -149,16 +199,16 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     private fun errorJson(message: String): String =
         JSONObject().put("ok", false).put("error", message).toString()
 
-    private fun errorMessage(err: Throwable): String {
-        if (err is MeshException) return err.message ?: "Something went wrong."
-        val text = redact(err.message ?: "Something went wrong.")
-        return if (text.length > 300) text.take(300) else text
-    }
+    private fun errorMessage(err: Throwable): String =
+        cleanOneLine(err.message ?: "Something went wrong. Try again.", 160)
 
     private fun handle(method: String, params: JSONObject): Any = when (method) {
         "getState" -> snapshot()
         "connect" -> {
             doConnect(params, interactive = true)
+            if (cancelRequested && (state.status != "disconnected" || state.traffic.error != null)) {
+                resetAfterCancel()
+            }
             snapshot()
         }
         "disconnect" -> doDisconnect()
@@ -329,14 +379,14 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
         state.settings = next
         if (next.killSwitch != previous.killSwitch && state.status == "connected") {
-            addLog("info", "Kill switch changes take effect the next time you connect.")
+            addLog("info", if (next.killSwitch) "Kill switch armed." else "Kill switch disarmed.")
         }
         val warpCountryChanged = next.warpCountry != previous.warpCountry
         commit()
         if (warpCountryChanged) {
             addLog("info", "Aether WARP exit country set to ${next.warpCountry}.")
             val live = findNode(state.traffic.activeNodeId)
-            if (state.status == "connected" && engineReady && live?.kind == "warp") {
+            if (!cancelRequested && state.status == "connected" && engineReady && live?.kind == "warp") {
                 val warp = warpNode()
                 if (warp != null) {
                     // Reconnect so Aether switches exit country.
@@ -479,8 +529,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             )
         }
         val removed = state.nodes.filter { it.subscriptionId == subId }.map { it.id }.toSet()
+        val kept = fresh.map { it.id }.toSet()
         state.nodes = (state.nodes.filter { it.subscriptionId != subId } + fresh).toMutableList()
-        for (id in removed) state.health.remove(id)
+        for (id in removed) if (id !in kept) state.health.remove(id)
         for (node in fresh) ensureHealth(node.id)
         if (state.activeNodeId == null || findNode(state.activeNodeId) == null) {
             state.activeNodeId = state.nodes.firstOrNull()?.id
@@ -556,7 +607,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             return snapshot()
         }
         state.activeNodeId = nodeId
-        if (state.status == "connected" && engineReady && state.traffic.activeNodeId != nodeId) {
+        if (!cancelRequested && state.status == "connected" && engineReady && state.traffic.activeNodeId != nodeId) {
             addLog("info", "Switching to ${node.name}.")
             startEngineFor(node, resetFailover = true, interactive = true)
             return snapshot()
@@ -640,20 +691,33 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         }
     }
 
-    private fun testAll(): Map<String, NodeHealth> {
+    private fun testAll(cancelled: () -> Boolean = { false }): Map<String, NodeHealth> {
         for (node in state.nodes) {
             if (node.kind == "warp") state.health.remove(node.id)
         }
         val nodes = state.nodes.filter { it.kind != "warp" }
         if (nodes.isEmpty()) return emptyMap()
+        val previous = nodes.associate { it.id to state.health[it.id] }
         for (node in nodes) {
             val prev = state.health[node.id]
             state.health[node.id] = NodeHealth(node.id, "checking", null, null, prev?.lastChecked, null)
         }
         commit()
-        val results = probeNodesIncrementally(nodes) { health ->
-            applyHealthResult(health)
-            commit()
+        val results = probeNodesIncrementally(nodes, { health ->
+            if (!cancelled()) {
+                applyHealthResult(health)
+                commit()
+            }
+        }, cancelled)
+        if (cancelled()) {
+            // Put the untested relays back so a cancelled connect leaves no mess.
+            for (node in nodes) {
+                val health = state.health[node.id]
+                if (health == null || health.status == "checking") {
+                    state.health[node.id] = previous[node.id] ?: NodeHealth.unknown(node.id)
+                }
+            }
+            return results
         }
         for (node in nodes) {
             val health = state.health[node.id]
@@ -671,19 +735,30 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         return results
     }
 
-    private fun probeAlternates(liveId: String) {
+    private fun probeAlternates(liveId: String, cancelled: () -> Boolean = { false }) {
         val others = state.nodes.filter { it.id != liveId && it.kind != "warp" }
         if (others.isEmpty()) return
+        val previous = others.associate { it.id to state.health[it.id] }
         for (node in others) {
             val prev = state.health[node.id]
             state.health[node.id] = NodeHealth(node.id, "checking", null, null, prev?.lastChecked, null)
         }
         commit()
-        probeNodesIncrementally(others) { health ->
-            if (health.nodeId.isNotEmpty()) {
+        probeNodesIncrementally(others, { health ->
+            if (!cancelled() && health.nodeId.isNotEmpty()) {
                 state.health[health.nodeId] = health
                 commit()
             }
+        }, cancelled)
+        if (cancelled()) {
+            for (node in others) {
+                if (state.health[node.id]?.status == "checking") {
+                    val prev = previous[node.id]
+                    if (prev == null) state.health.remove(node.id) else state.health[node.id] = prev
+                }
+            }
+            commit()
+            return
         }
         for (node in others) {
             if (state.health[node.id]?.status == "checking") {
@@ -703,30 +778,34 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     // ---- connect / disconnect / failover -----------------------------------
 
     private fun doConnect(params: JSONObject, interactive: Boolean) {
+        if (cancelRequested) return
         if (state.nodes.isEmpty()) throw MeshException("Add a relay first.")
 
         val requestedId = params.optString("nodeId", "").trim().ifEmpty { null }
-        var target: MeshNode?
-        if (requestedId != null) {
-            target = findNode(requestedId) ?: throw MeshException("That relay is not in your Mesh.")
-            state.activeNodeId = target.id
+        val target: MeshNode = if (requestedId != null) {
+            val requested = findNode(requestedId) ?: throw MeshException("That relay is not in your Mesh.")
+            state.activeNodeId = requested.id
             state.settings = state.settings.copy(smartRoute = false)
+            requested
         } else {
             val current = if (state.settings.smartRoute) null else findNode(state.activeNodeId)
             if (state.settings.smartRoute || current == null) {
                 val relays = state.nodes.filter { it.kind != "warp" }
-                if (relays.isEmpty()) {
-                    target = warpNode() ?: throw MeshException("No live relays. Try testing again.")
+                val picked = if (relays.isEmpty()) {
+                    warpNode() ?: throw MeshException("No live relays. Try testing again.")
                 } else {
-                    testAll()
-                    target = fastestOnline() ?: warpNode() ?: throw MeshException("No live relays. Try testing again.")
+                    testAll { cancelRequested }
+                    if (cancelRequested) return
+                    fastestOnline() ?: warpNode() ?: throw MeshException("No live relays. Try testing again.")
                 }
-                state.activeNodeId = target.id
+                state.activeNodeId = picked.id
+                picked
             } else {
-                target = current
+                current
             }
         }
 
+        if (cancelRequested) return
         if (state.status == "connected" && engineReady && state.traffic.activeNodeId == target.id) {
             return
         }
@@ -735,14 +814,168 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun startEngineFor(node: MeshNode, resetFailover: Boolean, interactive: Boolean): Boolean {
+        if (cancelRequested) return false
+        starting = true
+        try {
+            stopMonitor()
+            tunnelProbeFailures = 0
+            pendingColo = null
+            pendingCountry = null
+            warpCountryMismatchSeen = false
+            lastWarpProbeCountry = null
+            state.activeNodeId = node.id
+            state.status = "connecting"
+            state.traffic = state.traffic.copy(
+                status = "connecting",
+                activeNodeId = null,
+                connectedAt = null,
+                upBps = 0,
+                downBps = 0,
+                sessionUp = 0,
+                sessionDown = 0,
+                error = null,
+                colo = null,
+                pingMs = null,
+                country = null,
+            )
+            engineReady = false
+            state.engine = EngineInfo("tun", false, null)
+            addLog("info", "Connecting to ${node.name}...")
+            commit()
+
+            val result = startEngineBlocking(node, interactive)
+            if (result.cancelled || cancelRequested) {
+                safeStopEngine()
+                resetAfterCancel()
+                return false
+            }
+            if (!result.ok) {
+                safeStopEngine()
+                val raw = result.message ?: START_FAILED_ERROR
+                val message = publicError(raw, warp = node.kind == "warp")
+                state.status = "error"
+                state.traffic = state.traffic.copy(
+                    status = "error",
+                    activeNodeId = null,
+                    connectedAt = null,
+                    upBps = 0,
+                    downBps = 0,
+                    error = message,
+                    colo = null,
+                    pingMs = null,
+                    country = null,
+                )
+                engineReady = false
+                state.engine = EngineInfo("tun", false, null)
+                addLog("error", "Could not connect to ${node.name}: ${cleanOneLine(raw, 300)}")
+                commit()
+                persistNow()
+                return false
+            }
+
+            // Core being up isn't enough; send a real probe request through the
+            // tunnel before saying connected.
+            val expectedCountry = if (node.kind == "warp") state.settings.warpCountry else null
+            val probe = verifyTunnel(expectedCountry, relay = node.kind != "warp")
+            if (cancelRequested) {
+                safeStopEngine()
+                resetAfterCancel()
+                return false
+            }
+            if (probe == null) {
+                safeStopEngine()
+                tunnelProbeFailures = 0
+                pendingColo = null
+                pendingCountry = null
+                val message = if (warpCountryMismatchSeen && expectedCountry != null) {
+                    val actual = lastWarpProbeCountry
+                    if (actual != null) {
+                        "WARP exited in $actual instead of $expectedCountry."
+                    } else {
+                        "WARP exited in an unknown country instead of $expectedCountry."
+                    }
+                } else {
+                    NO_TRAFFIC_ERROR
+                }
+                state.status = "error"
+                state.traffic = state.traffic.copy(
+                    status = "error",
+                    activeNodeId = null,
+                    connectedAt = null,
+                    upBps = 0,
+                    downBps = 0,
+                    error = message,
+                    colo = null,
+                    pingMs = null,
+                    country = null,
+                )
+                engineReady = false
+                state.engine = EngineInfo("tun", false, null)
+                addLog("error", "Could not connect to ${node.name}: $message")
+                commit()
+                persistNow()
+                return false
+            }
+            if (cancelRequested) {
+                safeStopEngine()
+                resetAfterCancel()
+                return false
+            }
+
+            tunnelProbeFailures = 0
+            val isWarp = node.kind == "warp"
+            engineReady = true
+            state.engine = if (isWarp) {
+                EngineInfo("tun", true, "Aether WARP (free WARP)")
+            } else {
+                EngineInfo("tun", true, null)
+            }
+            val exitColo = if (isWarp) {
+                probe.colo ?: pendingColo
+            } else {
+                state.health[node.id]?.colo ?: probe.colo
+            }
+            val exitCountry = probe.country ?: if (isWarp) pendingCountry else null
+            pendingColo = null
+            pendingCountry = null
+            state.status = "connected"
+            state.traffic = state.traffic.copy(
+                status = "connected",
+                activeNodeId = node.id,
+                connectedAt = System.currentTimeMillis(),
+                upBps = 0,
+                downBps = 0,
+                sessionUp = 0,
+                sessionDown = 0,
+                error = null,
+                colo = exitColo,
+                pingMs = probe.pingMs,
+                country = exitCountry,
+            )
+            if (resetFailover) failoverTimes.clear()
+            lastTrafficPollMs = 0L
+            addLog("info", "Connected to ${node.name}.")
+            commit()
+            startMonitor()
+            return true
+        } finally {
+            starting = false
+            if (!connectBusy) cancelRequested = false
+        }
+    }
+
+    // Cancelled by the connect button while connecting: drop the tunnel and
+    // land on a clean disconnected state instead of an error.
+    private fun resetAfterCancel() {
         stopMonitor()
         tunnelProbeFailures = 0
         pendingColo = null
         pendingCountry = null
-        state.activeNodeId = node.id
-        state.status = "connecting"
+        warpCountryMismatchSeen = false
+        lastWarpProbeCountry = null
+        state.status = "disconnected"
         state.traffic = state.traffic.copy(
-            status = "connecting",
+            status = "disconnected",
             activeNodeId = null,
             connectedAt = null,
             upBps = 0,
@@ -756,133 +989,43 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         )
         engineReady = false
         state.engine = EngineInfo("tun", false, null)
-        addLog("info", "Connecting to ${node.name}...")
+        addLog("info", "Connection cancelled.")
+        persistNow()
         commit()
-
-        val result = startEngineBlocking(node, interactive)
-        if (!result.ok) {
-            safeStopEngine()
-            val message = redact(result.message ?: "Could not start the tunnel.")
-            state.status = "error"
-            state.traffic = state.traffic.copy(
-                status = "error",
-                activeNodeId = null,
-                connectedAt = null,
-                upBps = 0,
-                downBps = 0,
-                error = message,
-                colo = null,
-                pingMs = null,
-                country = null,
-            )
-            engineReady = false
-            state.engine = EngineInfo("tun", false, null)
-            addLog("error", "Could not connect to ${node.name}: $message")
-            commit()
-            persistNow()
-            return false
-        }
-
-        // Core being up isn't enough; send a real trace request through the
-        // tunnel before saying connected.
-        val expectedCountry = if (node.kind == "warp") state.settings.warpCountry else null
-        val probe = verifyTunnel(expectedCountry)
-        if (probe == null) {
-            safeStopEngine()
-            tunnelProbeFailures = 0
-            pendingColo = null
-            pendingCountry = null
-            val message = if (warpCountryMismatchSeen && expectedCountry != null) {
-                val actual = lastWarpProbeCountry ?: "an unknown country"
-                "Aether WARP exited in $actual instead of $expectedCountry."
-            } else {
-                "The tunnel started but no traffic passed through it."
-            }
-            state.status = "error"
-            state.traffic = state.traffic.copy(
-                status = "error",
-                activeNodeId = null,
-                connectedAt = null,
-                upBps = 0,
-                downBps = 0,
-                error = message,
-                colo = null,
-                pingMs = null,
-                country = null,
-            )
-            engineReady = false
-            state.engine = EngineInfo("tun", false, null)
-            addLog("error", "Could not connect to ${node.name}: $message")
-            commit()
-            persistNow()
-            return false
-        }
-
-        tunnelProbeFailures = 0
-        val isWarp = node.kind == "warp"
-        engineReady = true
-        state.engine = if (isWarp) {
-            EngineInfo("tun", true, "Aether WARP (free WARP)")
-        } else {
-            EngineInfo("tun", true, null)
-        }
-        val exitColo = if (isWarp) {
-            probe.colo ?: pendingColo
-        } else {
-            state.health[node.id]?.colo ?: probe.colo
-        }
-        val exitCountry = probe.country ?: if (isWarp) pendingCountry else null
-        pendingColo = null
-        pendingCountry = null
-        state.status = "connected"
-        state.traffic = state.traffic.copy(
-            status = "connected",
-            activeNodeId = node.id,
-            connectedAt = System.currentTimeMillis(),
-            upBps = 0,
-            downBps = 0,
-            sessionUp = 0,
-            sessionDown = 0,
-            error = null,
-            colo = exitColo,
-            pingMs = probe.pingMs,
-            country = exitCountry,
-        )
-        if (resetFailover) failoverTimes.clear()
-        lastTrafficPollMs = 0L
-        addLog("info", "Connected to ${node.name}.")
-        commit()
-        startMonitor()
-        return true
     }
 
-    private fun verifyTunnel(expectedCountry: String?): TunnelProbe? {
+    private fun verifyTunnel(expectedCountry: String?, relay: Boolean = false): TunnelProbe? {
         val attempts = 3
         warpCountryMismatchSeen = false
         lastWarpProbeCountry = null
         for (attempt in 0 until attempts) {
+            if (cancelRequested) return null
             val port = MeshVpnService.activeSocksPort
             if (port in 1..65535) {
                 val probe = try {
-                    probeTunnel(port)
+                    probeTunnel(port, connectivity = relay, cancelled = { cancelRequested })
                 } catch (_: Throwable) {
-                    // Tunnel may still be warming up. Try again.
+                    // Tunnel may still be warming up or was cancelled. Retry.
                     null
                 }
+                if (cancelRequested) return null
                 if (probe != null) {
-                    if (expectedCountry == null || probe.country == expectedCountry) return probe
+                    if (relay || expectedCountry == null || probe.country == expectedCountry) return probe
                     warpCountryMismatchSeen = true
                     lastWarpProbeCountry = probe.country
                 }
             }
             if (attempt < attempts - 1) {
-                try {
-                    // Short pause: the engine is already up, so a miss is
-                    // usually a reset or a wrong exit, not a cold start.
-                    Thread.sleep(200)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return null
+                // Short pause: the engine is already up, so a miss is
+                // usually a reset or a wrong exit, not a cold start.
+                for (slice in 0 until 4) {
+                    if (cancelRequested) return null
+                    try {
+                        Thread.sleep(50)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return null
+                    }
                 }
             }
         }
@@ -891,7 +1034,13 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
     private fun startEngineBlocking(node: MeshNode, interactive: Boolean): EngineStartResult {
         if (interactive) {
-            if (!ensureVpnConsent()) return EngineStartResult(false, "VPN permission was denied.")
+            if (!ensureVpnConsent()) {
+                return if (cancelRequested) {
+                    EngineStartResult(false, cancelled = true)
+                } else {
+                    EngineStartResult(false, "VPN permission was denied.")
+                }
+            }
         } else {
             val prepare = try {
                 VpnService.prepare(app)
@@ -900,17 +1049,39 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             }
             if (prepare != null) return EngineStartResult(false, "VPN permission was revoked.")
         }
+        if (cancelRequested) return EngineStartResult(false, cancelled = true)
 
         val future = CompletableFuture<EngineStartResult>()
-        synchronized(engineLock) {
+        val startToken = synchronized(engineLock) {
             serviceActive = true
             pendingStart = future
+            startTokenSeq += 1
+            pendingStartToken = startTokenSeq
+            serviceStartToken = startTokenSeq
+            startTokenSeq
         }
         val nodeJson = node.toJson().toString()
         val warpCountry = state.settings.warpCountry
         try {
+            val startEpoch = MeshVpnService.currentStopEpoch()
+            if (cancelRequested) {
+                synchronized(engineLock) {
+                    if (pendingStart === future) {
+                        pendingStart = null
+                        pendingStartToken = 0L
+                        serviceActive = false
+                    }
+                }
+                return EngineStartResult(false, cancelled = true)
+            }
             val live = try {
-                MeshVpnService.requestLiveStart(nodeJson, state.settings.dns, warpCountry)
+                MeshVpnService.requestLiveStart(
+                    nodeJson,
+                    state.settings.dns,
+                    warpCountry,
+                    startToken,
+                    startEpoch,
+                )
             } catch (_: Throwable) {
                 false
             }
@@ -920,25 +1091,51 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                     .putExtra(MeshVpnService.EXTRA_NODE, nodeJson)
                     .putExtra(MeshVpnService.EXTRA_DNS, state.settings.dns)
                     .putExtra(MeshVpnService.EXTRA_WARP_COUNTRY, warpCountry)
+                    .putExtra(MeshVpnService.EXTRA_START_EPOCH, startEpoch)
+                    .putExtra(MeshVpnService.EXTRA_START_TOKEN, startToken)
                 try {
                     app.startForegroundService(intent)
                 } catch (err: Throwable) {
+                    addLog("error", "Could not start the VPN service: ${redact(err.message ?: "background start blocked")}")
                     synchronized(engineLock) {
-                        if (pendingStart === future) pendingStart = null
+                        if (pendingStart === future) {
+                            pendingStart = null
+                            pendingStartToken = 0L
+                        }
                         serviceActive = false
                     }
-                    future.complete(EngineStartResult(false, "Could not start the VPN service: ${redact(err.message ?: "background start blocked")}"))
-                    return future.get()
+                    return EngineStartResult(false, START_FAILED_ERROR)
                 }
             }
-            return try {
-                future.get(120, TimeUnit.SECONDS)
-            } catch (_: Exception) {
-                EngineStartResult(false, "The tunnel did not start in time.")
+            val deadline = System.currentTimeMillis() + 120_000L
+            while (true) {
+                if (cancelRequested) {
+                    try {
+                        MeshVpnService.requestStop()
+                    } catch (_: Throwable) {
+                    }
+                    return EngineStartResult(false, cancelled = true)
+                }
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) return EngineStartResult(false, CONNECT_TIMEOUT_ERROR)
+                try {
+                    return future.get(minOf(left, 200L), TimeUnit.MILLISECONDS)
+                } catch (_: java.util.concurrent.TimeoutException) {
+                    // Keep polling so cancellation stays responsive.
+                } catch (_: Exception) {
+                    return if (cancelRequested) {
+                        EngineStartResult(false, cancelled = true)
+                    } else {
+                        EngineStartResult(false, CONNECT_TIMEOUT_ERROR)
+                    }
+                }
             }
         } finally {
             synchronized(engineLock) {
-                if (pendingStart === future) pendingStart = null
+                if (pendingStart === future) {
+                    pendingStart = null
+                    pendingStartToken = 0L
+                }
             }
         }
     }
@@ -960,10 +1157,18 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 future.complete(false)
             }
         }
-        return try {
-            future.get(90, TimeUnit.SECONDS)
-        } catch (_: Exception) {
-            false
+        val deadline = System.currentTimeMillis() + 90_000L
+        while (true) {
+            if (cancelRequested) return false
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) return false
+            try {
+                return future.get(minOf(left, 200L), TimeUnit.MILLISECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                // Keep polling so the connect button can cancel a pending dialog.
+            } catch (_: Exception) {
+                return false
+            }
         }
     }
 
@@ -973,12 +1178,14 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         synchronized(engineLock) {
             if (!serviceActive) {
                 pendingStop = null
+                pendingStopToken = 0L
                 engineReady = false
                 state.engine = state.engine.copy(ready = false)
                 return
             }
             future = CompletableFuture()
             pendingStop = future
+            pendingStopToken = serviceStartToken
         }
         try {
             val live = try {
@@ -993,7 +1200,10 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         } catch (_: Throwable) {
             synchronized(engineLock) {
                 serviceActive = false
-                if (pendingStop === future) pendingStop = null
+                if (pendingStop === future) {
+                    pendingStop = null
+                    pendingStopToken = 0L
+                }
             }
             future.complete(true)
         }
@@ -1003,7 +1213,10 @@ class MeshController(private val app: Application) : EngineBus.Listener {
             // Don't wait forever; the system cleans up the service.
         }
         synchronized(engineLock) {
-            if (pendingStop === future) pendingStop = null
+            if (pendingStop === future) {
+                pendingStop = null
+                pendingStopToken = 0L
+            }
             serviceActive = false
         }
         engineReady = false
@@ -1026,6 +1239,7 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun doDisconnect(): JSONObject {
+        cancelRequested = false
         val serviceRunning = synchronized(engineLock) { serviceActive }
         val running = engineReady || MeshVpnService.engineAlive || serviceRunning
         tunnelProbeFailures = 0
@@ -1099,6 +1313,9 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun handleEngineExit(rawMessage: String) {
+        // A disconnect already in flight owns the shutdown; never report it as
+        // a drop or start a failover behind the user's back.
+        if (cancelRequested) return
         // While connecting, verifyTunnel decides the result. Reacting to a
         // drop here too would start a failover that the connect path overwrites.
         if (state.status != "connected") return
@@ -1112,7 +1329,10 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
         val failedId = state.traffic.activeNodeId ?: state.activeNodeId
         val failedNode = findNode(failedId)
-        val message = redact(rawMessage.ifBlank { "Tunnel stopped unexpectedly." })
+        val message = publicError(
+            rawMessage.ifBlank { if (failedNode?.kind == "warp") WARP_STOPPED_ERROR else ENGINE_STOPPED_ERROR },
+            warp = failedNode?.kind == "warp",
+        )
         if (failedId != null && failedNode?.kind != "warp") {
             state.health[failedId] = NodeHealth(
                 failedId,
@@ -1179,11 +1399,15 @@ class MeshController(private val app: Application) : EngineBus.Listener {
         addLog("info", "Looking for a backup relay after ${failedNode?.name ?: "the live relay"} dropped.")
         commit()
 
+        failoverScanning = true
         try {
-            testAll()
+            testAll { cancelRequested }
         } catch (_: Throwable) {
             // Health results already reflect failures; pick from what I have.
+        } finally {
+            failoverScanning = false
         }
+        if (cancelRequested) return
 
         var next = fastestOnline(failedId)
         if (next == null && engineDead) next = fastestOnline(null)
@@ -1298,16 +1522,18 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
     private fun monitorTick() {
         if (state.status != "connected" || !engineReady) return
+        val cancelled = { cancelRequested || state.status != "connected" || !engineReady }
         val liveId = state.traffic.activeNodeId
         val live = findNode(liveId) ?: return
         if (live.kind == "warp") {
             // WARP has no HTTP health endpoint, so I fetch the Cloudflare trace
             // page through the live tunnel to check real traffic.
             val probe = try {
-                probeTunnel(MeshVpnService.activeSocksPort)
+                probeTunnel(MeshVpnService.activeSocksPort, cancelled = cancelled)
             } catch (_: Throwable) {
                 null
             }
+            if (cancelled()) return
             val expected = state.settings.warpCountry
             if (probe != null && probe.country == expected) {
                 tunnelProbeFailures = 0
@@ -1332,12 +1558,11 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 return
             }
             addLog("warn", "Aether WARP stopped passing traffic.")
-            safeStopEngine()
             handleEngineExit("Aether WARP stopped passing traffic.")
             return
         }
         val health = try {
-            probeNode(live)
+            probeNode(live, cancelled)
         } catch (err: Throwable) {
             NodeHealth(
                 live.id,
@@ -1348,20 +1573,51 @@ class MeshController(private val app: Application) : EngineBus.Listener {
                 redact(err.message ?: "Health check failed."),
             )
         }
+        if (cancelled()) return
         state.health[live.id] = health
+        var tunnelFailed = false
         if (health.status == "online") {
-            state.traffic = state.traffic.copy(
-                colo = health.colo ?: state.traffic.colo,
-                pingMs = health.latencyMs ?: state.traffic.pingMs,
+            // /health only proves the Worker answers. Also check a real Google
+            // 204 through the tunnel, like WARP's trace check, so a relay with
+            // broken DNS or egress is caught instead of leaving the app dead.
+            val tunnelProbe = try {
+                probeTunnel(MeshVpnService.activeSocksPort, connectivity = true, cancelled = cancelled)
+            } catch (_: Throwable) {
+                null
+            }
+            if (cancelled()) return
+            if (tunnelProbe != null) {
+                tunnelProbeFailures = 0
+                state.traffic = state.traffic.copy(
+                    colo = health.colo ?: state.traffic.colo,
+                    pingMs = health.latencyMs ?: state.traffic.pingMs,
+                )
+                commit()
+                if (state.settings.smartRoute) probeAlternates(live.id, cancelled)
+                return
+            }
+            tunnelProbeFailures += 1
+            addLog(
+                "warn",
+                "${live.name} tunnel check failed ($tunnelProbeFailures/$tunnelProbeFailureLimit).",
             )
-            commit()
-            if (state.settings.smartRoute) probeAlternates(live.id)
-            return
+            if (tunnelProbeFailures < tunnelProbeFailureLimit) {
+                commit()
+                return
+            }
+            tunnelFailed = true
+        } else {
+            tunnelProbeFailures = 0
         }
 
+        if (cancelled()) return
         state.traffic = state.traffic.copy(upBps = 0, downBps = 0)
         commit()
-        addLog("warn", "${live.name} stopped answering health checks.")
+        addLog(
+            "warn",
+            if (tunnelFailed) "${live.name} stopped passing traffic."
+            else "${live.name} stopped answering health checks.",
+        )
         if (state.settings.autoFailover) {
             doFailover(live.id, engineDead = false)
         } else {
@@ -1371,6 +1627,12 @@ class MeshController(private val app: Application) : EngineBus.Listener {
     }
 
     private fun pollTraffic() {
+        // The early stop from a pending disconnect clears engine flags before
+        // the worker reaches doDisconnect; don't mistake that for a crash.
+        if (cancelRequested) {
+            lastTrafficPollMs = 0L
+            return
+        }
         if (state.status != "connected" || !engineReady) {
             lastTrafficPollMs = 0L
             return
@@ -1430,31 +1692,75 @@ class MeshController(private val app: Application) : EngineBus.Listener {
 
     // ---- EngineBus callbacks (any thread) ----------------------------------
 
-    override fun onEngineStarted(nodeId: String) {
-        val completion: CompletableFuture<EngineStartResult>
+    override fun onEngineStarted(nodeId: String, startToken: Long) {
+        val completion: CompletableFuture<EngineStartResult>?
+        var orphan = false
         synchronized(engineLock) {
-            serviceActive = true
-            completion = pendingStart ?: return
+            val current = startToken != 0L &&
+                startToken == pendingStartToken &&
+                startToken == serviceStartToken
+            if (current) {
+                serviceActive = true
+                completion = pendingStart
+                if (completion == null) orphan = true
+            } else {
+                completion = null
+                orphan = startToken != 0L &&
+                    startToken == serviceStartToken &&
+                    pendingStart == null
+            }
         }
-        completion.complete(EngineStartResult(true, null))
+        if (completion != null) {
+            completion.complete(EngineStartResult(true, null))
+            return
+        }
+        if (orphan) {
+            // A cancelled or timed-out start left an orphan tunnel behind.
+            val live = try {
+                MeshVpnService.requestStop()
+            } catch (_: Throwable) {
+                false
+            }
+            if (!live) {
+                synchronized(engineLock) {
+                    if (serviceStartToken == startToken) serviceActive = false
+                }
+            }
+        }
     }
 
-    override fun onEngineFailed(nodeId: String, message: String) {
-        val completion = synchronized(engineLock) { pendingStart }
+    override fun onEngineFailed(nodeId: String, message: String, startToken: Long) {
+        val completion = synchronized(engineLock) {
+            if (startToken != 0L &&
+                startToken == pendingStartToken &&
+                startToken == serviceStartToken
+            ) {
+                pendingStart
+            } else {
+                null
+            }
+        }
         completion?.complete(EngineStartResult(false, message))
     }
 
-    override fun onEngineStopped(nodeId: String?) {
+    override fun onEngineStopped(nodeId: String?, startToken: Long) {
         val stop: CompletableFuture<Boolean>?
         val start: CompletableFuture<EngineStartResult>?
+        var completeStop = false
+        var failStart = false
         synchronized(engineLock) {
-            serviceActive = false
+            if (startToken != 0L && startToken == serviceStartToken) {
+                serviceActive = false
+            }
             stop = pendingStop
             start = pendingStart
+            completeStop = stop != null && (startToken == pendingStopToken || startToken == 0L)
+            failStart = start != null && !start.isDone &&
+                startToken != 0L && startToken == pendingStartToken
         }
-        stop?.complete(true)
-        if (start != null && !start.isDone) {
-            start.complete(EngineStartResult(false, "The tunnel stopped before it finished starting."))
+        if (completeStop) stop?.complete(true)
+        if (failStart) {
+            start?.complete(EngineStartResult(false, "The tunnel stopped before it finished starting."))
         }
     }
 

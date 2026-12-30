@@ -57,9 +57,22 @@ val PSIPHON_WARP_COUNTRIES = listOf(
 )
 val WARP_COUNTRIES = NAT64_WARP_COUNTRIES + PLAIN_WARP_COUNTRIES + PSIPHON_WARP_COUNTRIES
 const val DEFAULT_WARP_COUNTRY = "NL"
-val WARP_COUNTRY_ERROR = "WARP exit country must be one of ${WARP_COUNTRIES.joinToString(", ")}."
+const val WARP_COUNTRY_ERROR = "Choose a supported WARP exit country."
 
 fun isWarpCountry(value: String?): Boolean = value != null && value in WARP_COUNTRIES
+
+// Short public errors. Raw engine output stays in logs.
+const val AETHER_MISSING_ERROR = "WARP engine is missing. Reinstall Mesh VPN or add a relay."
+const val AETHER_PSIPHON_MISSING_ERROR =
+    "WARP helper is missing. Reinstall Mesh VPN or pick NL, GB, FI, US or IR."
+const val WARP_UNREACHABLE_ERROR = "Could not reach WARP. Try again or pick another exit."
+const val NO_TRAFFIC_ERROR = "The tunnel started but no traffic passed through it."
+const val ENGINE_STOPPED_ERROR = "Engine stopped unexpectedly."
+const val WARP_STOPPED_ERROR = "WARP engine stopped unexpectedly."
+const val START_FAILED_ERROR = "Could not start the tunnel. Check the logs for details."
+const val CONNECT_TIMEOUT_ERROR = "Connection timed out. Try again."
+const val RELAY_UNREACHABLE_ERROR = "Relay unreachable. Try another relay."
+const val ADMIN_ERROR = "Could not start the tunnel. Check the VPN permission and try again."
 
 fun usesPsiphon(country: String): Boolean = country in PSIPHON_WARP_COUNTRIES
 

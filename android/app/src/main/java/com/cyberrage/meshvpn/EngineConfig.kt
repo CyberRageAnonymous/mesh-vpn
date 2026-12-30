@@ -12,7 +12,7 @@ const val TUN_IPV4_ADDRESS = "172.19.0.1"
 const val TUN_IPV4_PREFIX = 30
 const val TUN_IPV6_ADDRESS = "fc00::1"
 const val TUN_IPV6_PREFIX = 126
-const val TUN_MTU = 1500
+const val TUN_MTU = 1280
 
 fun dnsServerFor(setting: String): String =
     if (setting == "google") "8.8.8.8" else "1.1.1.1"
@@ -37,6 +37,63 @@ private val PRIVATE_IPV4 = listOf(
 )
 private val PRIVATE_IPV6 = listOf("::1/128", "fc00::/7", "fe80::/10")
 
+// Cloudflare Workers cannot dial Cloudflare IP ranges. Apps with their own
+// DoH/DoT (Chrome Secure DNS, Firefox, Android Private DNS) bypass the port 53
+// hijack, so their requests would hang on 1.1.1.1 instead of using our Google
+// DoH through the relay. Block them fast so apps fall back to OS DNS.
+// Google DoH (8.8.8.8 / dns.google) works through the relay, so it stays open.
+private val RELAY_BLOCKED_DOH_DOMAINS = listOf(
+    "cloudflare-dns.com",
+    "one.one.one.one",
+    "dns.quad9.net",
+    "opendns.com",
+    "dns.adguard.com",
+    "dns.adguard-dns.com",
+    "dns.nextdns.io",
+    "dns.controld.com",
+)
+private val RELAY_BLOCKED_DOH_IPS = listOf(
+    "1.1.1.1/32",
+    "1.0.0.1/32",
+    "9.9.9.9/32",
+    "149.112.112.112/32",
+    "208.67.222.222/32",
+    "208.67.220.220/32",
+    "94.140.14.14/32",
+    "94.140.15.15/32",
+)
+private val RELAY_DOMAIN_RE = Regex("^[a-zA-Z0-9.-]+$")
+
+private fun jsonArray(values: List<String>): JSONArray {
+    val out = JSONArray()
+    for (value in values) out.put(value)
+    return out
+}
+
+private fun blockedDohRules(): List<JSONObject> {
+    val rules = mutableListOf<JSONObject>()
+    val domains = jsonArray(RELAY_BLOCKED_DOH_DOMAINS.map { "domain:$it" })
+    for (port in listOf("443", "853")) {
+        rules.add(
+            JSONObject()
+                .put("type", "field")
+                .put("inboundTag", JSONArray().put("socks-in"))
+                .put("domain", domains)
+                .put("port", port)
+                .put("outboundTag", "block"),
+        )
+        rules.add(
+            JSONObject()
+                .put("type", "field")
+                .put("inboundTag", JSONArray().put("socks-in"))
+                .put("ip", jsonArray(RELAY_BLOCKED_DOH_IPS))
+                .put("port", port)
+                .put("outboundTag", "block"),
+        )
+    }
+    return rules
+}
+
 fun buildXrayConfig(
     node: MeshNode,
     socksPort: Int,
@@ -60,7 +117,24 @@ fun buildXrayConfig(
     // lookups are tagged "dns" so the rule below sends them through the relay
     // instead of leaking locally. IPv4 only: Aether is IPv4-only and Iranian
     // mobile networks often drop IPv6, so AAAA answers made apps hang.
-    val dnsServers = JSONArray().put(dohUrlFor(dnsSetting)).put(fallbackTcpDnsFor(dnsSetting))
+    // Cloudflare Workers block outbound connects to Cloudflare IPs, so relays
+    // can't use 1.1.1.1 DoH. They resolve through Google instead; WARP keeps
+    // whatever DNS provider the user picked.
+    val effectiveDns = if (node.kind == "warp") dnsSetting else "google"
+    val isRelayDomain = node.kind != "warp" && RELAY_DOMAIN_RE.matches(node.address)
+    val dnsServers = JSONArray()
+    if (isRelayDomain) {
+        // Xray resolves the VLESS outbound's own hostname with the DNS module.
+        // If those lookups ride the relay too, the tunnel can never come up;
+        // pin the relay hostname to the system resolver like sing-box's
+        // domain_resolver: "local".
+        dnsServers.put(
+            JSONObject()
+                .put("address", "localhost")
+                .put("domains", JSONArray().put("domain:${node.address}")),
+        )
+    }
+    dnsServers.put(dohUrlFor(effectiveDns)).put(fallbackTcpDnsFor(effectiveDns))
     root.put(
         "dns",
         JSONObject()
@@ -75,6 +149,17 @@ fun buildXrayConfig(
         .put("port", socksPort)
         .put("protocol", "socks")
         .put("settings", JSONObject().put("auth", "noauth").put("udp", true))
+    if (node.kind != "warp") {
+        // Sniff TLS/HTTP so app DoH connections that already resolved to an IP
+        // still match the hostname reject rules.
+        socksInbound.put(
+            "sniffing",
+            JSONObject()
+                .put("enabled", true)
+                .put("destOverride", JSONArray().put("http").put("tls").put("quic"))
+                .put("routeOnly", true),
+        )
+    }
     root.put("inbounds", JSONArray().put(socksInbound))
 
     // WARP uses Aether's local SOCKS port instead of a relay. DNS, stats and
@@ -151,6 +236,20 @@ fun buildXrayConfig(
             .put("port", "53")
             .put("outboundTag", "dns-out"),
     )
+    // Apps with built-in DoH/DoT bypass port 53; fail the unreachable ones fast.
+    if (node.kind != "warp") {
+        for (rule in blockedDohRules()) rules.put(rule)
+    }
+    // Resolve the relay's own hostname locally, never through itself.
+    if (isRelayDomain) {
+        rules.put(
+            JSONObject()
+                .put("type", "field")
+                .put("inboundTag", JSONArray().put("dns"))
+                .put("domain", JSONArray().put("domain:${node.address}"))
+                .put("outboundTag", "direct"),
+        )
+    }
     // The DNS module's own upstream lookups go through the relay.
     rules.put(
         JSONObject()
@@ -176,13 +275,23 @@ fun buildXrayConfig(
             .put("ip", JSONArray().put("::/0"))
             .put("outboundTag", "block"),
     )
-    // The relay carries TCP only, so remaining UDP fails fast instead of
-    // hanging. Aether handles UDP (QUIC, calls), so WARP sends it to proxy.
+    // QUIC/HTTP3 breaks in practice for both paths: relays are TCP-only,
+    // and WARP's nested Aether tunnel makes UDP/443 unreliable for Google
+    // and other apps. Reject UDP/443 so clients fall back to TCP/TLS.
+    // DNS is already handled by the DNS module above.
     if (node.kind != "warp") {
         rules.put(
             JSONObject()
                 .put("type", "field")
                 .put("network", "udp")
+                .put("outboundTag", "block"),
+        )
+    } else {
+        rules.put(
+            JSONObject()
+                .put("type", "field")
+                .put("network", "udp")
+                .put("port", "443")
                 .put("outboundTag", "block"),
         )
     }

@@ -124,7 +124,11 @@ test("prepareTunBinary surfaces denied elevation and drops the marker", async (t
         stderr: "\u001b[31mError:\u001b[0m polkit authentication failed, sorry\n",
       }),
     }),
-    /TUN permission[\s\S]*polkit authentication failed/,
+    (err) => {
+      assert.equal(err.message, "Tunnel needs admin rights once. Approve the prompt or use proxy-only mode.");
+      assert.match(err.detail, /polkit authentication failed/);
+      return true;
+    },
   );
   assert.equal(fs.existsSync(`${dest}.src`), false);
   assert.equal(preparedBinary(source, dataDir), null);
@@ -139,7 +143,7 @@ test("prepareTunBinary handles null status and rejects on missing source", async
     prepareTunBinary({ source, dataDir }, {
       runElevated: async () => ({ status: null, stdout: "", stderr: "" }),
     }),
-    /Could not get TUN permission/,
+    /Tunnel needs admin rights once\. Approve the prompt or use proxy-only mode\./,
   );
   assert.equal(fs.existsSync(`${tunBinaryPath(dataDir)}.src`), false);
 
@@ -147,6 +151,6 @@ test("prepareTunBinary handles null status and rejects on missing source", async
     prepareTunBinary({ source: path.join(dataDir, "no-such-core"), dataDir }, {
       runElevated: okElevated([]),
     }),
-    /Could not read sing-box source/,
+    /Could not read the tunnel helper for TUN setup\./,
   );
 });

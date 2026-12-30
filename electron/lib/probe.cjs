@@ -24,8 +24,15 @@ const MIN_FALLBACK_MS = 500;
 const USER_AGENT = "MeshVPN/0.1.0";
 
 const TARGETS = [
-  { ip: [1, 1, 1, 1], host: TRACE_IP, servername: TRACE_SERVERNAME },
-  { ip: null, host: FALLBACK_HOST, servername: FALLBACK_HOST },
+  { kind: "trace", ip: [1, 1, 1, 1], host: TRACE_IP, servername: TRACE_SERVERNAME },
+  { kind: "trace", ip: null, host: FALLBACK_HOST, servername: FALLBACK_HOST },
+];
+// The Cloudflare Worker relay can't dial Cloudflare IPs, so trace probes fail
+// there no matter what. For relays I check a real Google 204 through the
+// tunnel instead; country is not needed for a relay.
+const CONNECTIVITY_HOST = "www.google.com";
+const CONNECTIVITY_TARGETS = [
+  { kind: "connectivity", ip: null, host: CONNECTIVITY_HOST, servername: CONNECTIVITY_HOST },
 ];
 
 function field(text, name) {
@@ -130,6 +137,16 @@ function runAttempt(port, target, timeoutMs, options) {
       const head = raw.toString("ascii", 0, headerEnd);
       const status = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(head);
       if (!status) return fail(new Error("WARP probe got a bad trace response."));
+      if (target.kind === "connectivity") {
+        if (status[1] !== "204" && status[1] !== "200") {
+          return fail(new Error(`WARP probe connectivity check returned HTTP ${status[1]}.`));
+        }
+        return succeed({
+          pingMs: Math.max(0, Math.round(Date.now() - startedAt)),
+          country: null,
+          colo: null,
+        });
+      }
       if (status[1] !== "200") return fail(new Error(`WARP probe trace returned HTTP ${status[1]}.`));
 
       const afterHead = raw.subarray(headerEnd + 4);
@@ -180,8 +197,9 @@ function runAttempt(port, target, timeoutMs, options) {
       tlsSocket.once("error", fail);
       tlsSocket.on("secureConnect", () => {
         mark("tls");
+        const path = target.kind === "connectivity" ? "/generate_204" : "/cdn-cgi/trace";
         tlsSocket.write(
-          `GET /cdn-cgi/trace HTTP/1.1\r\nHost: ${target.servername}\r\nUser-Agent: ${USER_AGENT}\r\nConnection: close\r\n\r\n`,
+          `GET ${path} HTTP/1.1\r\nHost: ${target.servername}\r\nUser-Agent: ${USER_AGENT}\r\nConnection: close\r\n\r\n`,
         );
       });
       tlsSocket.on("data", (data) => {
@@ -271,12 +289,13 @@ function socksProbe(socksPort, options = {}) {
 
     // Both targets share one deadline: the fallback is a safety net, not a
     // second full-length attempt.
+    const targets = options.mode === "connectivity" ? CONNECTIVITY_TARGETS : TARGETS;
     const deadline = Date.now() + timeoutMs;
     let index = 0;
     let lastError = null;
 
     const runNext = () => {
-      const target = TARGETS[index];
+      const target = targets[index];
       index += 1;
       const remaining = deadline - Date.now();
       if (!target || remaining <= 0) {
@@ -289,7 +308,7 @@ function socksProbe(socksPort, options = {}) {
         // port) is target-independent, and a tiny budget cannot finish the
         // slow path anyway; in both cases the first error is the real one.
         const budgetLeft = deadline - Date.now();
-        if (index < TARGETS.length && sentConnect && budgetLeft >= MIN_FALLBACK_MS) {
+        if (index < targets.length && sentConnect && budgetLeft >= MIN_FALLBACK_MS) {
           runNext();
         } else {
           reject(error);
@@ -309,5 +328,6 @@ module.exports = {
   TRACE_PORT,
   TRACE_SERVERNAME,
   FALLBACK_HOST,
+  CONNECTIVITY_HOST,
   MIN_FALLBACK_MS,
 };

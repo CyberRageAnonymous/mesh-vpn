@@ -4,6 +4,8 @@
 
 const { app, BrowserWindow, Menu, clipboard, ipcMain, nativeTheme, session, shell } = require("electron");
 const path = require("node:path");
+const fs = require("node:fs");
+const os = require("node:os");
 const { pathToFileURL } = require("node:url");
 const { AppStore } = require("./lib/store.cjs");
 const { MeshController } = require("./lib/controller.cjs");
@@ -11,7 +13,28 @@ const { MeshController } = require("./lib/controller.cjs");
 app.setName("Mesh VPN");
 if (process.platform === "win32") app.setAppUserModelId("com.cyberrage.meshvpn");
 
-const gotLock = app.requestSingleInstanceLock();
+// Packaged-app smoke test: MESH_SMOKE_TEST=1 (or --smoke-test) boots the real
+// window/controller/store against a throwaway profile, asks for getState over
+// the real preload + ipc path, then exits. No tunnel, no auto connect, and the
+// real config is never touched. scripts/smoke-packaged.mjs drives this.
+const SMOKE_TEST = process.env.MESH_SMOKE_TEST === "1" || process.argv.includes("--smoke-test");
+let smokeDir = "";
+let smokeStage = "boot";
+let smokeWatchdog = 0;
+let smokeDone = false;
+
+if (SMOKE_TEST) {
+  // Everything this run writes lands in here, so app.setPath has to happen
+  // before ready and before anything reads userData.
+  smokeDir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-smoke-"));
+  app.setPath("userData", smokeDir);
+  process.env.MESH_NO_AUTOCONNECT = "1";
+  process.env.MESH_DATA_DIR = path.join(smokeDir, "data");
+}
+
+// A smoke run must never fight a real install (or a leftover instance) for
+// the single-instance lock, so it just skips asking for one.
+const gotLock = SMOKE_TEST ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
@@ -247,6 +270,139 @@ async function shutdownAndExit() {
   app.exit(0);
 }
 
+// ---- smoke test -----------------------------------------------------------
+
+function smokeNote(message) {
+  smokeStage = message;
+  console.log(`[mesh-smoke] ${message}`);
+}
+
+// The page round-trips getState through the same preload/ipc path the UI
+// uses, so a dead bridge or a wedged controller fails the run instead of
+// looking like a green build.
+const SMOKE_GET_STATE = `
+  new Promise((resolve) => {
+    const id = "smoke-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+    const original = window.__meshResolve;
+    const timer = setTimeout(() => resolve(JSON.stringify({ ok: false, error: "no reply within 10s" })), 10000);
+    window.__meshResolve = (rid, responseJson) => {
+      if (String(rid) === id) {
+        window.__meshResolve = original;
+        clearTimeout(timer);
+        resolve(responseJson);
+      }
+      if (original) original(rid, responseJson);
+    };
+    try {
+      window.MeshHost.postMessage(JSON.stringify({ id, method: "getState", params: {} }));
+    } catch (err) {
+      clearTimeout(timer);
+      resolve(JSON.stringify({ ok: false, error: String(err) }));
+    }
+  })
+`;
+
+async function smokePoll(check, tries = 20) {
+  for (let attempt = 0; attempt < tries; attempt++) {
+    if (smokeDone) return false;
+    try {
+      if (await check()) return true;
+    } catch {
+      // Page still settling; try again.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  return false;
+}
+
+async function smokeExit(code, detail) {
+  if (smokeDone) return;
+  smokeDone = true;
+  clearTimeout(smokeWatchdog);
+  try {
+    if (controller) {
+      await Promise.race([
+        controller.shutdown(),
+        new Promise((resolve) => setTimeout(resolve, 6000)),
+      ]);
+    }
+  } catch {
+    // Report the smoke result even if the core was already gone.
+  }
+  if (code === 0) {
+    const marker = process.env.MESH_SMOKE_MARKER || path.join(smokeDir, "MESH_SMOKE_OK");
+    try {
+      fs.writeFileSync(marker, `MESH_SMOKE_OK ${new Date().toISOString()}\n`);
+      console.log("MESH_SMOKE_OK");
+    } catch (err) {
+      console.error(`[mesh-smoke] could not write marker ${marker}: ${err.message}`);
+      code = 1;
+    }
+  }
+  if (code !== 0) {
+    console.error(`[mesh-smoke] FAIL stage=${smokeStage}${detail ? ` ${detail}` : ""}`);
+  }
+  app.exit(code);
+}
+
+async function smokeVerifyRenderer() {
+  if (smokeDone || !mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    smokeNote("page loaded");
+    const rendererReady = await smokePoll(() =>
+      mainWindow.webContents.executeJavaScript(
+        `Boolean(window.MeshHost && typeof window.MeshHost.postMessage === "function" &&
+          typeof window.__meshResolve === "function" && typeof window.__meshEvent === "function" &&
+          document.getElementById("root") && document.getElementById("root").childElementCount > 0)`,
+        true
+      )
+    );
+    if (!rendererReady) {
+      await smokeExit(1, "renderer never became ready (bridge or #root missing)");
+      return;
+    }
+    smokeNote("renderer ready");
+
+    const raw = await mainWindow.webContents.executeJavaScript(SMOKE_GET_STATE, true);
+    let reply = null;
+    try {
+      reply = JSON.parse(raw);
+    } catch {
+      await smokeExit(1, "getState reply was not JSON");
+      return;
+    }
+    if (!reply || reply.ok !== true || !reply.result || typeof reply.result !== "object") {
+      await smokeExit(1, `getState failed: ${(reply && reply.error) || String(raw).slice(0, 200)}`);
+      return;
+    }
+    const status = reply.result.status;
+    if (status && status !== "disconnected") {
+      await smokeExit(1, `started a tunnel on its own (status=${status})`);
+      return;
+    }
+    smokeNote("getState ok");
+    await smokeExit(0);
+  } catch (err) {
+    await smokeExit(1, err && err.message ? err.message : String(err));
+  }
+}
+
+function runSmokeTest() {
+  smokeNote(`profile ${smokeDir}`);
+  smokeWatchdog = setTimeout(() => {
+    void smokeExit(1, `gave up after 60s`);
+  }, 60000);
+  let started = false;
+  const onLoaded = () => {
+    if (started) return;
+    started = true;
+    void smokeVerifyRenderer();
+  };
+  // createWindow() only just called loadFile(), so the page cannot have
+  // finished yet; this listener runs before anything verifies the renderer.
+  mainWindow.webContents.on("did-finish-load", onLoaded);
+}
+
 function registerIpc() {
   ipcMain.on("mesh:request", (event, raw) => {
     if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
@@ -289,6 +445,7 @@ function start() {
 
     registerIpc();
     createWindow();
+    if (SMOKE_TEST) runSmokeTest();
   });
 
   app.on("activate", () => {

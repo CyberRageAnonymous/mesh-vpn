@@ -11,7 +11,7 @@ const TUN_CAPABILITY = "cap_net_admin+ep";
 const ELEVATE_TIMEOUT_MS = 180000;
 const SETCAP_CANDIDATES = ["/usr/sbin/setcap", "/sbin/setcap", "/usr/bin/setcap"];
 const PKEXEC_CANDIDATES = ["/usr/bin/pkexec"];
-const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const ADMIN_ERROR = "Tunnel needs admin rights once. Approve the prompt or use proxy-only mode.";
 
 function tunBinaryPath(dataDir) {
   return path.join(dataDir, "bin", "sing-box");
@@ -54,9 +54,13 @@ function firstExisting(candidates, fallback) {
 
 // pkexec runs setcap as root; the user gets up to three minutes to type their
 // password before I give up.
-function runElevated(program, args) {
+function runElevated(program, args, signal = null) {
   return new Promise((resolve, reject) => {
     const pkexec = firstExisting(PKEXEC_CANDIDATES, "pkexec");
+    if (signal?.aborted) {
+      reject(new Error("TUN permission setup cancelled."));
+      return;
+    }
     let child;
     try {
       child = spawn(pkexec, [program, ...args], {
@@ -70,26 +74,26 @@ function runElevated(program, args) {
     let stdout = "";
     let stderr = "";
     let settled = false;
-    const timer = setTimeout(() => {
+    const finish = (done) => {
       if (settled) return;
       settled = true;
-      child.kill();
-      reject(new Error("TUN permission setup timed out."));
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
+      done();
+    };
+    const onAbort = () => {
+      try { child.kill(); } catch { /* already dead */ }
+      finish(() => reject(new Error("TUN permission setup cancelled.")));
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* already dead */ }
+      finish(() => reject(new Error("TUN permission setup timed out.")));
     }, ELEVATE_TIMEOUT_MS);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("close", (status) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ status, stdout, stderr });
-    });
+    child.on("error", (err) => finish(() => reject(err)));
+    child.on("close", (status) => finish(() => resolve({ status, stdout, stderr })));
   });
 }
 
@@ -101,21 +105,21 @@ function copyBinary(dest, bytes) {
     fs.writeFileSync(tmp, bytes, { mode: 0o755 });
     fs.chmodSync(tmp, 0o755);
     fs.renameSync(tmp, dest);
-  } catch (err) {
+  } catch {
     try { fs.unlinkSync(tmp); } catch {}
-    throw new Error(`Could not copy sing-box for TUN setup: ${err.message}`);
+    throw new Error("Could not prepare the TUN helper. Check disk space and try again.");
   }
 }
 
-async function prepareTunBinary({ source, dataDir }, deps = {}) {
+async function prepareTunBinary({ source, dataDir, signal = null }, deps = {}) {
   const dest = tunBinaryPath(dataDir);
   const marker = `${dest}.src`;
   // Hash the original bytes up front; the marker has to describe what I copied.
   let bytes;
   try {
     bytes = fs.readFileSync(source);
-  } catch (err) {
-    throw new Error(`Could not read sing-box source for TUN setup: ${err.message}`);
+  } catch {
+    throw new Error("Could not read the tunnel helper for TUN setup.");
   }
   const hash = crypto.createHash("sha256").update(bytes).digest("hex");
   copyBinary(dest, bytes);
@@ -130,17 +134,20 @@ async function prepareTunBinary({ source, dataDir }, deps = {}) {
 
   const setcap = firstExisting(SETCAP_CANDIDATES, "setcap");
   const runner = deps.runElevated ?? runElevated;
-  const result = await runner(setcap, [TUN_CAPABILITY, dest]);
+  const result = await runner(setcap, [TUN_CAPABILITY, dest], signal);
+  if (signal?.aborted) throw new Error("TUN permission setup cancelled.");
   if (result?.status !== 0) {
-    const detail = String(result?.stderr || "").replace(ANSI_RE, "").trim().slice(0, 200);
-    throw new Error(`Could not get TUN permission (cancelled or denied).${detail ? ` ${detail}` : ""}`);
+    const err = new Error(ADMIN_ERROR);
+    // Keep raw pkexec/setcap output off the UI; the engine writes it to logs.
+    err.detail = `${result?.stderr || ""}${result?.stdout || ""}`.trim();
+    throw err;
   }
 
   try {
     fs.writeFileSync(marker, hash, { mode: 0o600 });
     fs.chmodSync(marker, 0o600);
-  } catch (err) {
-    throw new Error(`Could not save TUN setup marker: ${err.message}`);
+  } catch {
+    throw new Error("Could not save TUN setup state. Check disk space and try again.");
   }
   return dest;
 }

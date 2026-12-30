@@ -11,10 +11,13 @@ const AETHER_COLO_RE = /\bvia\s+([A-Z]{3})\b/;
 const AETHER_EXIT_RE = /\b(?:gool|masque) exit:\s*[^,\s]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b/;
 const LASTCONN_FILE = "warp-masque-lastconn.toml";
 const PEER_STATE_FILE = "mesh-peer.json";
-const PEER_STARTUP_SECS = 8;
+const PEER_STARTUP_SECS = 6;
+// lastconn has no country tag. I only trust it as a pin when it was written
+// recently, so an old gateway can't stall a warm connect.
+const PEER_FRESH_MS = 30 * 60 * 1000;
 const MAX_PEER_FILE_BYTES = 4096;
-const MISSING_ERROR = "Aether WARP engine is missing. Reinstall Mesh VPN or add a relay.";
-const PSIPHON_MISSING_ERROR = "Aether Psiphon helper is missing. Reinstall Mesh VPN or use NL, GB, FI, US or IR.";
+const MISSING_ERROR = "WARP engine is missing. Reinstall Mesh VPN or add a relay.";
+const PSIPHON_MISSING_ERROR = "WARP helper is missing. Reinstall Mesh VPN or pick NL, GB, FI, US or IR.";
 const NAT64_COUNTRIES = Object.freeze(["NL", "GB", "FI", "US"]);
 const PLAIN_COUNTRIES = Object.freeze(["IR"]);
 // Tested from Iran with the Psiphon handshake helper.
@@ -24,7 +27,7 @@ const PSIPHON_COUNTRIES = Object.freeze([
 ]);
 const WARP_COUNTRIES = Object.freeze([...NAT64_COUNTRIES, ...PLAIN_COUNTRIES, ...PSIPHON_COUNTRIES]);
 const DEFAULT_WARP_COUNTRY = "NL";
-const WARP_COUNTRY_ERROR = `WARP exit country must be one of ${WARP_COUNTRIES.join(", ")}.`;
+const WARP_COUNTRY_ERROR = "Choose a supported WARP exit country.";
 
 function isWarpCountry(value) {
   return typeof value === "string" && WARP_COUNTRIES.includes(value);
@@ -129,25 +132,38 @@ function readLastPeer(dataDir) {
   return text ? parseLastPeer(text) : null;
 }
 
+function lastPeerIsFresh(dataDir, now = Date.now()) {
+  try {
+    const mtime = fs.statSync(lastConnPath(dataDir)).mtimeMs;
+    return Number.isFinite(mtime) && now - mtime <= PEER_FRESH_MS;
+  } catch {
+    return false;
+  }
+}
+
 // Aether's lastconn file has no country in it, so I keep a small sidecar with
-// the peer and exit country. That way a gateway saved for NL isn't pinned
-// after I pick IR.
-function readPinnedPeer(dataDir, country) {
+// the peer and exit country. If the sidecar is missing (older build or an
+// interrupted upgrade) I still pin a fresh lastconn, but never an old one.
+function readPinnedPeer(dataDir, country, now = Date.now()) {
   if (!country) return null;
   const peer = readLastPeer(dataDir);
   if (!peer) return null;
   const text = readSmallFile(peerStatePath(dataDir));
-  if (!text) return null;
-  try {
-    const saved = JSON.parse(text);
-    return saved?.peer === peer && saved?.country === country ? peer : null;
-  } catch {
-    return null;
+  if (text) {
+    try {
+      const saved = JSON.parse(text);
+      if (saved?.peer === peer && saved?.country === country) return peer;
+      return null;
+    } catch {
+      return null;
+    }
   }
+  return lastPeerIsFresh(dataDir, now) ? peer : null;
 }
 
-function rememberPinnedPeer(dataDir, country) {
-  const peer = readLastPeer(dataDir);
+function rememberPinnedPeer(dataDir, country, fallbackPeer = null) {
+  const saved = readLastPeer(dataDir);
+  const peer = saved || (isPeerAddress(fallbackPeer) ? fallbackPeer : null);
   if (!peer || !country) return null;
   try {
     fs.mkdirSync(aetherDataDir(dataDir), { recursive: true, mode: 0o700 });
@@ -155,6 +171,18 @@ function rememberPinnedPeer(dataDir, country) {
     return peer;
   } catch {
     return null;
+  }
+}
+
+// A dead pin must not survive into the next connect, and the fresh-lastconn
+// fallback means the cache file itself has to go too.
+function forgetPinnedPeer(dataDir) {
+  for (const file of [peerStatePath(dataDir), lastConnPath(dataDir)]) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
   }
 }
 
@@ -169,11 +197,20 @@ function buildAetherArgs({ port, configPath, country, psiphonBin, peer } = {}) {
   // --exit-loc checks the real exit country. IR uses plain MASQUE. The rest
   // run gool; NAT64 countries pin --nat64 to the same pick, and the others
   // handshake through the bundled Psiphon helper in that country.
+  //
+  // --no-data-check drops Aether's own end-to-end data-plane probes on both the
+  // MASQUE and the inner WireGuard side (about 755ms plus 410ms on a warm
+  // connect) because they ask the tunnel the same question --exit-loc already
+  // answers: the exit check is an HTTP request through the finished tunnel and
+  // runs before the socks5 line, so a gateway that cannot carry traffic never
+  // serves. The controller's Cloudflare trace probe still verifies real
+  // traffic and the exact exit country before status becomes connected.
   const args = [
     usesPlainMasque(exitCountry) ? "--masque" : "--gool",
     "--turbo",
     "-4",
     "--quick-reconnect",
+    "--no-data-check",
     "--exit-loc",
     exitCountry,
   ];
@@ -230,6 +267,7 @@ module.exports = {
   LASTCONN_FILE,
   PEER_STATE_FILE,
   PEER_STARTUP_SECS,
+  PEER_FRESH_MS,
   MISSING_ERROR,
   PSIPHON_MISSING_ERROR,
   NAT64_COUNTRIES,
@@ -253,6 +291,7 @@ module.exports = {
   readLastPeer,
   readPinnedPeer,
   rememberPinnedPeer,
+  forgetPinnedPeer,
   buildAetherArgs,
   parseColo,
   parseAetherExit,

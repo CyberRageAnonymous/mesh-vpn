@@ -4,10 +4,15 @@
 const { Engine } = require("./engine.cjs");
 const nodesLib = require("./nodes.cjs");
 const tester = require("./tester.cjs");
-const { redact } = require("./redact.cjs");
+const { redact, cleanError, classifyError, ERRORS } = require("./redact.cjs");
 const { socksProbe } = require("./probe.cjs");
 const { proxyOnlyMode, BUILTIN_WARP_NODE } = require("./store.cjs");
-const { DEFAULT_WARP_COUNTRY, WARP_COUNTRY_ERROR, isWarpCountry } = require("./aether.cjs");
+const {
+  DEFAULT_WARP_COUNTRY,
+  WARP_COUNTRY_ERROR,
+  isWarpCountry,
+  forgetPinnedPeer,
+} = require("./aether.cjs");
 
 const BOOLEAN_SETTINGS = ["autoConnect", "smartRoute", "autoFailover", "killSwitch"];
 // Retry cadence while the tunnel warms up: the first attempt usually lands on
@@ -70,10 +75,14 @@ class MeshController {
     this.tunnelProbeFailures = 0;
 
     this.transition = null;
+    this.disconnectPromise = null;
+    this.attempts = new Set();
     this.testingPromise = null;
     this.failoverPromise = null;
     this.monitorTimer = null;
     this.monitoring = false;
+    this.monitorEpoch = 0;
+    this.connectionEpoch = 0;
     this.failoverTimes = [];
     this.engineReady = false;
 
@@ -97,6 +106,9 @@ class MeshController {
     }
 
     this._normalizeLoadedState();
+    // Keep the running build visible in the log tab so a stale packaged build
+    // is obvious when comparing reports.
+    this._log("info", `Mesh VPN ${this.store.state.version} (${this.store.state.platform}) started.`);
   }
 
   _normalizeLoadedState() {
@@ -159,10 +171,76 @@ class MeshController {
 
   _pushToast(message, tone = "info") {
     try {
-      this.emit({ type: "toast", message: redact(message), tone });
+      this.emit({ type: "toast", message: cleanError(message, 160), tone });
     } catch {
       // Ignore closed windows.
     }
+  }
+
+  _newAttempt() {
+    const attempt = { controller: new AbortController(), cancelled: false };
+    this.attempts.add(attempt);
+    return attempt;
+  }
+
+  _releaseAttempt(attempt) {
+    this.attempts.delete(attempt);
+  }
+
+  _isCancelled(attempt) {
+    return Boolean(attempt?.cancelled || attempt?.controller?.signal?.aborted);
+  }
+
+  _abortAttempts() {
+    for (const attempt of this.attempts) {
+      attempt.cancelled = true;
+      try {
+        attempt.controller.abort();
+      } catch {
+        // Already aborted.
+      }
+    }
+  }
+
+  _publicError(err, warp = false) {
+    const raw = err?.message || err || ERRORS.startFailed;
+    return cleanError(classifyError(raw, { warp }), 160);
+  }
+
+  _raceAbort(promise, attempt) {
+    const signal = attempt?.controller?.signal;
+    if (signal?.aborted) return Promise.resolve({ aborted: true });
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve({ aborted: true });
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve(promise).then(
+        (value) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve({ aborted: false, value });
+        },
+        (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  _sleepAbortable(ms, signal) {
+    if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener("abort", done, { once: true });
+    });
   }
 
   _commit() {
@@ -258,6 +336,10 @@ class MeshController {
       clearInterval(this.monitorTimer);
       this.monitorTimer = null;
     }
+    // Bump the epoch so a tick already awaiting a probe can never write
+    // state, fail over or restart the tunnel after a stop/disconnect.
+    this.monitorEpoch += 1;
+    this.monitoring = false;
   }
 
   _startMonitor() {
@@ -360,6 +442,9 @@ class MeshController {
       if (state.status === "connected" && this.engineReady && live?.kind === "warp") {
         this._commit();
         if (this.failoverPromise) await this.failoverPromise.catch(() => {});
+        // A disconnect can land while we wait for a failover scan; never start
+        // a new engine behind its back.
+        if (this.disconnectPromise) return this.snapshot();
         const warp = this._warpNode();
         if (warp && this.store.state.status === "connected" && this.engineReady) {
           await this._startEngineFor(warp, { resetFailover: true });
@@ -437,7 +522,7 @@ class MeshController {
       this._commit();
       return this.snapshot();
     } catch (err) {
-      const message = redact(err?.message || "Subscription failed.");
+      const message = cleanError(err?.message || "Subscription failed.", 160);
       let sub = existing;
       if (!sub) {
         sub = {
@@ -471,7 +556,7 @@ class MeshController {
         this._log("info", `Refreshed ${sub.name} (${fresh.length} relay${fresh.length === 1 ? "" : "s"}).`);
       } catch (err) {
         // Keep the previous relays from this subscription when refresh fails.
-        sub.error = redact(err?.message || "Subscription failed.");
+        sub.error = cleanError(err?.message || "Subscription failed.", 160);
         this._log("warn", `Subscription ${sub.name} failed: ${sub.error}`);
       }
     }
@@ -521,6 +606,7 @@ class MeshController {
     const node = this._findNode(nodeId);
     if (!node) throw new Error("Relay not found.");
     if (this.transition) await this.transition.catch(() => {});
+    if (this.disconnectPromise) await this.disconnectPromise.catch(() => {});
     if (this.failoverPromise) await this.failoverPromise.catch(() => {});
 
     const state = this.store.state;
@@ -634,15 +720,27 @@ class MeshController {
         () => this.snapshot(),
       );
     }
-    const run = this._doConnect(params).finally(() => {
+    if (this.disconnectPromise) {
+      return this.disconnectPromise.then(
+        () => this.snapshot(),
+        () => this.snapshot(),
+      );
+    }
+    const attempt = this._newAttempt();
+    const run = this._doConnect(params, attempt).finally(() => {
+      this._releaseAttempt(attempt);
       if (this.transition === run) this.transition = null;
     });
     this.transition = run;
     return run;
   }
 
-  async _doConnect(params = {}) {
-    if (this.failoverPromise) await this.failoverPromise.catch(() => {});
+  async _doConnect(params = {}, attempt = null) {
+    if (this.failoverPromise) {
+      if (attempt) await this._raceAbort(this.failoverPromise.catch(() => {}), attempt);
+      else await this.failoverPromise.catch(() => {});
+    }
+    if (this._isCancelled(attempt)) return this.snapshot();
     const state = this.store.state;
     if (state.nodes.length === 0) throw new Error("Add a relay first.");
 
@@ -659,7 +757,10 @@ class MeshController {
       if (state.settings.smartRoute || !current) {
         // No relays means WARP straight away, no probe spam.
         if (this._relayNodes().length > 0) {
-          await this._testAll({ freshMs: this.healthFreshMs });
+          const raced = attempt
+            ? await this._raceAbort(this._testAll({ freshMs: this.healthFreshMs }), attempt)
+            : { aborted: false, value: await this._testAll({ freshMs: this.healthFreshMs }) };
+          if (raced.aborted || this._isCancelled(attempt)) return this.snapshot();
           target = this._fastestOnline();
         }
         target = target || this._warpNode();
@@ -670,28 +771,46 @@ class MeshController {
       }
     }
 
+    if (this._isCancelled(attempt)) return this.snapshot();
     if (state.status === "connected" && this.engineReady && this._liveNodeId() === target.id) {
       return this.snapshot();
     }
 
     this.failoverTimes = [];
-    await this._startEngineFor(target, { resetFailover: true });
+    await this._startEngineFor(target, { resetFailover: true, attempt });
     return this.snapshot();
   }
 
-  async _verifyTunnel(expectedCountry = null) {
+  async _verifyTunnel(expectedCountry = null, attempt = null, options = {}) {
+    const relay = Boolean(options.relay);
     let mismatchSeen = false;
     let actualCountry = null;
-    for (let attempt = 0; attempt < this.verifyAttempts; attempt += 1) {
-      const timeoutMs = this.verifyTimeouts[Math.min(attempt, this.verifyTimeouts.length - 1)];
+    const signal = attempt?.controller?.signal || null;
+    for (let i = 0; i < this.verifyAttempts; i += 1) {
+      if (this._isCancelled(attempt)) break;
+      const timeoutMs = this.verifyTimeouts[Math.min(i, this.verifyTimeouts.length - 1)];
       const stages = process.env.MESH_CONNECT_DEBUG === "1";
       try {
-        const probe = await this.socksProbe(this.engine.probePort, { timeoutMs, stages });
+        const probePromise = this.socksProbe(this.engine.probePort, {
+          timeoutMs,
+          stages,
+          ...(relay ? { mode: "connectivity" } : {}),
+        });
+        let probe;
+        if (attempt) {
+          const raced = await this._raceAbort(probePromise, attempt);
+          if (raced.aborted) break;
+          probe = raced.value;
+        } else {
+          probe = await probePromise;
+        }
         if (probe) {
           if (stages && probe.stages) {
             this._debugTiming(`probe stages ${JSON.stringify(probe.stages)}`);
           }
-          if (!expectedCountry || probe.country === expectedCountry) return { probe, mismatchSeen: false, country: null };
+          if (relay || !expectedCountry || probe.country === expectedCountry) {
+            return { probe, mismatchSeen: false, country: null };
+          }
           // Wrong-country exit doesn't count as a working WARP tunnel for this pick.
           // Keep trying.
           mismatchSeen = true;
@@ -700,8 +819,10 @@ class MeshController {
       } catch {
         // Tunnel is still settling; try again.
       }
-      if (this.verifyDelayMs > 0 && attempt < this.verifyAttempts - 1) {
-        await new Promise((resolve) => setTimeout(resolve, this.verifyDelayMs));
+      if (this._isCancelled(attempt)) break;
+      if (this.verifyDelayMs > 0 && i < this.verifyAttempts - 1) {
+        if (signal) await this._sleepAbortable(this.verifyDelayMs, signal);
+        else await new Promise((resolve) => setTimeout(resolve, this.verifyDelayMs));
       }
     }
     return { probe: null, mismatchSeen, country: actualCountry };
@@ -709,6 +830,13 @@ class MeshController {
 
   async _startEngineFor(node, options = {}) {
     const state = this.store.state;
+    const attempt = options.attempt || this._newAttempt();
+    const ownsAttempt = !options.attempt;
+    if (this._isCancelled(attempt)) {
+      if (ownsAttempt) this._releaseAttempt(attempt);
+      return this.snapshot();
+    }
+    this.connectionEpoch += 1;
     const expectedCountry = node.kind === "warp" ? state.settings.warpCountry : null;
     this._stopMonitor();
     this.tunnelProbeFailures = 0;
@@ -732,138 +860,176 @@ class MeshController {
     this._commit();
 
     const startedAt = Date.now();
+    const signal = attempt.controller.signal;
     let meta;
     let startError = null;
     try {
-      meta = await this.engine.start({
-        node,
-        settings: { ...state.settings },
-        exitCountry: expectedCountry,
-        proxyOnly: this.proxyOnly,
-      });
-      this._debugTiming(`${node.name}: engine start ${Date.now() - startedAt}ms`);
-    } catch (err) {
-      startError = err;
-      if (this.engine.usedPeer) {
-        // The saved gateway is dead or rejected us. Drop the pin and scan again.
-        const firstMessage = redact(err?.message || "The saved WARP gateway did not start.");
-        this._log("warn", "Saved WARP gateway did not answer, scanning fresh.");
-        this._log("warn", firstMessage);
-        const retryAt = Date.now();
-        try {
-          meta = await this.engine.start({
-            node,
-            settings: { ...state.settings },
-            exitCountry: expectedCountry,
-            proxyOnly: this.proxyOnly,
-            usePeer: false,
-          });
-          startError = null;
-          this._debugTiming(`${node.name}: engine start (fresh scan) ${Date.now() - retryAt}ms`);
-        } catch (retryErr) {
-          const freshMessage = redact(retryErr?.message || "Could not start the tunnel.");
-          startError = new Error(`${firstMessage} Fresh scan: ${freshMessage}`);
+      try {
+        meta = await this.engine.start({
+          node,
+          settings: { ...state.settings },
+          exitCountry: expectedCountry,
+          proxyOnly: this.proxyOnly,
+          signal,
+        });
+        this._debugTiming(`${node.name}: engine start ${Date.now() - startedAt}ms`);
+      } catch (err) {
+        if (this._isCancelled(attempt) || err?.code === "MESH_CANCELLED") {
+          await this._safeStopEngine();
+          return this.snapshot();
+        }
+        startError = err;
+        if (this.engine.usedPeer) {
+          // The saved gateway is dead or rejected us. Drop the pin and scan again.
+          const firstMessage = redact(err?.message || "The saved WARP gateway did not start.");
+          this._log("warn", "Saved WARP gateway did not answer, scanning fresh.");
+          this._log("warn", firstMessage);
+          forgetPinnedPeer(this.store.dataDir);
+          const retryAt = Date.now();
+          try {
+            meta = await this.engine.start({
+              node,
+              settings: { ...state.settings },
+              exitCountry: expectedCountry,
+              proxyOnly: this.proxyOnly,
+              usePeer: false,
+              signal,
+            });
+            startError = null;
+            this._debugTiming(`${node.name}: engine start (fresh scan) ${Date.now() - retryAt}ms`);
+          } catch (retryErr) {
+            if (this._isCancelled(attempt) || retryErr?.code === "MESH_CANCELLED") {
+              await this._safeStopEngine();
+              return this.snapshot();
+            }
+            this._log("warn", redact(retryErr?.message || "Could not start the tunnel."));
+            startError = retryErr;
+          }
         }
       }
-    }
-    if (!meta) {
-      await this._safeStopEngine();
-      const message = redact(startError?.message || "Could not start the tunnel.");
-      state.status = "error";
-      state.traffic.status = "error";
-      state.traffic.activeNodeId = null;
-      state.traffic.connectedAt = null;
-      state.traffic.upBps = 0;
-      state.traffic.downBps = 0;
-      state.traffic.error = message;
-      state.traffic.colo = null;
-      state.traffic.pingMs = null;
-      state.traffic.country = null;
-      state.engine.ready = false;
-      state.engine.note = this._defaultEngineNote();
-      this._log("error", `Could not connect to ${node.name}: ${message}`);
-      this._commit();
-      this._persistNow();
-      return this.snapshot();
-    }
-
-    const verifyAt = Date.now();
-    const verification = await this._verifyTunnel(expectedCountry);
-    this._debugTiming(`${node.name}: tunnel verify ${Date.now() - verifyAt}ms`);
-    const probe = verification.probe;
-    if (!probe) {
-      await this._safeStopEngine();
-      const message = verification.mismatchSeen
-        ? `Aether WARP exited in ${verification.country || "an unknown country"} instead of ${expectedCountry}.`
-        : "The tunnel started but no traffic passed through it.";
-      // The tunnel came up but carried no traffic. Drop this relay's fresh
-      // health timestamp so the next smart-route connect re-tests it instead
-      // of trusting a stale "online" answer.
-      if (node.kind !== "warp" && state.health[node.id]) {
-        state.health[node.id].lastChecked = null;
+      if (this._isCancelled(attempt)) {
+        await this._safeStopEngine();
+        return this.snapshot();
       }
-      state.status = "error";
-      state.traffic.status = "error";
-      state.traffic.activeNodeId = null;
-      state.traffic.connectedAt = null;
+      if (!meta) {
+        await this._safeStopEngine();
+        const message = this._publicError(startError, node.kind === "warp");
+        state.status = "error";
+        state.traffic.status = "error";
+        state.traffic.activeNodeId = null;
+        state.traffic.connectedAt = null;
+        state.traffic.upBps = 0;
+        state.traffic.downBps = 0;
+        state.traffic.error = message;
+        state.traffic.colo = null;
+        state.traffic.pingMs = null;
+        state.traffic.country = null;
+        state.engine.ready = false;
+        state.engine.note = this._defaultEngineNote();
+        this._log("error", `Could not connect to ${node.name}: ${message}`);
+        this._commit();
+        this._persistNow();
+        return this.snapshot();
+      }
+
+      const verifyAt = Date.now();
+      const verification = await this._verifyTunnel(expectedCountry, attempt, { relay: node.kind !== "warp" });
+      this._debugTiming(`${node.name}: tunnel verify ${Date.now() - verifyAt}ms`);
+      if (this._isCancelled(attempt)) {
+        await this._safeStopEngine();
+        return this.snapshot();
+      }
+      const probe = verification.probe;
+      if (!probe) {
+        await this._safeStopEngine();
+        const message = verification.mismatchSeen
+          ? `WARP exited in ${verification.country || "an unknown country"} instead of ${expectedCountry}.`
+          : ERRORS.noTraffic;
+        // The tunnel came up but carried no traffic. Drop this relay's fresh
+        // health timestamp so the next smart-route connect re-tests it instead
+        // of trusting a stale "online" answer.
+        if (node.kind !== "warp" && state.health[node.id]) {
+          state.health[node.id].lastChecked = null;
+        }
+        state.status = "error";
+        state.traffic.status = "error";
+        state.traffic.activeNodeId = null;
+        state.traffic.connectedAt = null;
+        state.traffic.upBps = 0;
+        state.traffic.downBps = 0;
+        state.traffic.sessionUp = 0;
+        state.traffic.sessionDown = 0;
+        state.traffic.error = message;
+        state.traffic.colo = null;
+        state.traffic.pingMs = null;
+        state.traffic.country = null;
+        state.engine.ready = false;
+        state.engine.note = this._defaultEngineNote();
+        this._log("error", `Could not connect to ${node.name}: ${message}`);
+        this._commit();
+        this._persistNow();
+        return this.snapshot();
+      }
+
+      if (this._isCancelled(attempt)) {
+        await this._safeStopEngine();
+        return this.snapshot();
+      }
+      const mode = meta?.mode === "proxy" || this.proxyOnly ? "proxy" : "tun";
+      this.engineReady = true;
+      state.engine.mode = mode;
+      state.engine.ready = true;
+      state.engine.note = node.kind === "warp"
+        ? `Aether WARP (free WARP)${mode === "proxy" ? " · local proxy" : ""}`
+        : this._defaultEngineNote();
+      state.status = "connected";
+      state.traffic.status = "connected";
+      state.traffic.activeNodeId = node.id;
+      state.traffic.connectedAt = this.now();
       state.traffic.upBps = 0;
       state.traffic.downBps = 0;
       state.traffic.sessionUp = 0;
       state.traffic.sessionDown = 0;
-      state.traffic.error = message;
-      state.traffic.colo = null;
-      state.traffic.pingMs = null;
-      state.traffic.country = null;
-      state.engine.ready = false;
-      state.engine.note = this._defaultEngineNote();
-      this._log("error", `Could not connect to ${node.name}: ${message}`);
+      state.traffic.error = null;
+      state.traffic.pingMs = probe.pingMs ?? null;
+      state.traffic.country = probe.country
+        || (node.kind === "warp" && this.engine.country === expectedCountry ? this.engine.country : null)
+        || null;
+      // Aether may log the exit while connect is still running. The engine keeps
+      // the latest value for that case.
+      state.traffic.colo = node.kind === "warp"
+        ? (this.engine.colo || probe.colo || null)
+        : (state.health[node.id]?.colo || probe.colo || null);
+      this.tunnelProbeFailures = 0;
+      if (options.resetFailover) this.failoverTimes = [];
+      this._debugTiming(`${node.name}: connected in ${Date.now() - startedAt}ms`);
+      this._log("info", mode === "proxy" ? `Connected to ${node.name} in local proxy mode.` : `Connected to ${node.name}.`);
       this._commit();
-      this._persistNow();
+      this._startMonitor();
       return this.snapshot();
+    } finally {
+      if (ownsAttempt) this._releaseAttempt(attempt);
     }
-
-    const mode = meta?.mode === "proxy" || this.proxyOnly ? "proxy" : "tun";
-    this.engineReady = true;
-    state.engine.mode = mode;
-    state.engine.ready = true;
-    state.engine.note = node.kind === "warp"
-      ? `Aether WARP (free WARP)${mode === "proxy" ? " · local proxy" : ""}`
-      : this._defaultEngineNote();
-    state.status = "connected";
-    state.traffic.status = "connected";
-    state.traffic.activeNodeId = node.id;
-    state.traffic.connectedAt = this.now();
-    state.traffic.upBps = 0;
-    state.traffic.downBps = 0;
-    state.traffic.sessionUp = 0;
-    state.traffic.sessionDown = 0;
-    state.traffic.error = null;
-    state.traffic.pingMs = probe.pingMs ?? null;
-    state.traffic.country = probe.country
-      || (node.kind === "warp" && this.engine.country === expectedCountry ? this.engine.country : null)
-      || null;
-    // Aether may log the exit while connect is still running. The engine keeps
-    // the latest value for that case.
-    state.traffic.colo = node.kind === "warp"
-      ? (this.engine.colo || probe.colo || null)
-      : (state.health[node.id]?.colo || probe.colo || null);
-    this.tunnelProbeFailures = 0;
-    if (options.resetFailover) this.failoverTimes = [];
-    this._debugTiming(`${node.name}: connected in ${Date.now() - startedAt}ms`);
-    this._log("info", mode === "proxy" ? `Connected to ${node.name} in local proxy mode.` : `Connected to ${node.name}.`);
-    this._commit();
-    this._startMonitor();
-    return this.snapshot();
   }
 
-  async disconnect() {
-    if (this.transition) await this.transition.catch(() => {});
-    if (this.failoverPromise) await this.failoverPromise.catch(() => {});
-    return this._doDisconnect();
+  disconnect() {
+    if (this.disconnectPromise) return this.disconnectPromise;
+    this._stopMonitor();
+    this._abortAttempts();
+    const run = (async () => {
+      if (this.transition) await this.transition.catch(() => {});
+      if (this.failoverPromise) await this.failoverPromise.catch(() => {});
+      return this._doDisconnect();
+    })().finally(() => {
+      if (this.disconnectPromise === run) this.disconnectPromise = null;
+    });
+    this.disconnectPromise = run;
+    return run;
   }
 
   async _doDisconnect() {
     const state = this.store.state;
+    this.connectionEpoch += 1;
     this.tunnelProbeFailures = 0;
     const running = this.engineReady || Boolean(this.engine?.isRunning?.());
     if (state.status === "disconnected" && !running) {
@@ -938,6 +1104,7 @@ class MeshController {
 
   _handleEngineExit(info = {}) {
     const state = this.store.state;
+    this.connectionEpoch += 1;
     this.tunnelProbeFailures = 0;
     // verifyTunnel already handles failures while connecting. Don't start a
     // failover here too, or the connect path overwrites it.
@@ -956,10 +1123,10 @@ class MeshController {
 
     const failedId = state.traffic.activeNodeId || state.activeNodeId;
     const failedNode = failedId ? this._findNode(failedId) : null;
-    const rawMessage = String(info?.message || "Tunnel stopped unexpectedly.");
-    const message = redact(rawMessage);
-
     const isWarp = failedNode?.kind === "warp";
+    const rawMessage = String(info?.message || "Tunnel stopped unexpectedly.");
+    const message = cleanError(classifyError(rawMessage, { warp: isWarp }), 160);
+    if (info?.tail) this._log("warn", info.tail);
     if (failedId && !isWarp) {
       state.health[failedId] = {
         ...(state.health[failedId] || { nodeId: failedId }),
@@ -1004,15 +1171,18 @@ class MeshController {
 
   _failover({ failedId, engineDead, message }) {
     if (this.failoverPromise) return this.failoverPromise;
-    const run = this._doFailover({ failedId, engineDead, message }).finally(() => {
+    const attempt = this._newAttempt();
+    const run = this._doFailover({ failedId, engineDead, message }, attempt).finally(() => {
+      this._releaseAttempt(attempt);
       if (this.failoverPromise === run) this.failoverPromise = null;
     });
     this.failoverPromise = run;
     return run;
   }
 
-  async _doFailover({ failedId, engineDead }) {
+  async _doFailover({ failedId, engineDead }, attempt = null) {
     const state = this.store.state;
+    this.connectionEpoch += 1;
     const failedNode = failedId ? this._findNode(failedId) : null;
     const previousConnectedAt = state.traffic.connectedAt;
     const previousLiveId = state.traffic.activeNodeId;
@@ -1037,16 +1207,21 @@ class MeshController {
     this._commit();
 
     try {
-      await this._testAll();
+      const raced = attempt
+        ? await this._raceAbort(this._testAll(), attempt)
+        : { aborted: false, value: await this._testAll() };
+      if (raced.aborted || this._isCancelled(attempt)) return this.snapshot();
     } catch {
       // Tester already recorded failures. Pick from whatever answered.
     }
+    if (this._isCancelled(attempt)) return this.snapshot();
 
     let next = this._fastestOnline(failedId);
     if (!next && engineDead) next = this._fastestOnline(null);
     // A dead relay can fall back to the built-in WARP; a dead WARP cannot.
     if (!next && engineDead && failedNode?.kind !== "warp") next = this._warpNode();
     if (!next) {
+      if (this._isCancelled(attempt)) return this.snapshot();
       if (!engineDead) {
         // The tunnel is still running; a failed probe is not a reason to kill it.
         const current = previousLiveId ? this._findNode(previousLiveId) : null;
@@ -1068,6 +1243,7 @@ class MeshController {
         }
       }
       await this._safeStopEngine();
+      if (this._isCancelled(attempt)) return this.snapshot();
       const error = failedNode?.kind === "warp"
         ? "Aether WARP dropped and no relay answered."
         : "Relay dropped and no backup relay is online.";
@@ -1087,16 +1263,17 @@ class MeshController {
       return this.snapshot();
     }
 
+    if (this._isCancelled(attempt)) return this.snapshot();
     state.activeNodeId = next.id;
     this._log("info", `Switching to ${next.name}.`);
-    await this._startEngineFor(next, { resetFailover: false });
+    await this._startEngineFor(next, { resetFailover: false, attempt });
     return this.snapshot();
   }
 
-  async _probeAlternates(liveId) {
+  async _probeAlternates(liveId, isCurrent = () => true) {
     const state = this.store.state;
     const others = this._relayNodes().filter((node) => node.id !== liveId);
-    if (others.length === 0) return;
+    if (others.length === 0 || !isCurrent()) return;
     for (const node of others) {
       state.health[node.id] = {
         nodeId: node.id,
@@ -1111,12 +1288,13 @@ class MeshController {
     try {
       await this.testNodesFn(others, {
         onResult: (health) => {
-          if (!health?.nodeId) return;
+          if (!health?.nodeId || !isCurrent()) return;
           state.health[health.nodeId] = health;
           this._commit();
         },
       });
     } catch {
+      if (!isCurrent()) return;
       // Leave previous health entries instead of failing the monitor loop.
       for (const node of others) {
         if (state.health[node.id]?.status === "checking") {
@@ -1142,6 +1320,13 @@ class MeshController {
     const live = liveId ? this._findNode(liveId) : null;
     if (!live) return;
 
+    const epoch = this.monitorEpoch;
+    const connectionEpoch = this.connectionEpoch;
+    const isCurrent = () =>
+      this.monitorEpoch === epoch &&
+      this.connectionEpoch === connectionEpoch &&
+      this.store.state.status === "connected" &&
+      this.engineReady;
     this.monitoring = true;
     try {
       if (live.kind === "warp") {
@@ -1152,6 +1337,7 @@ class MeshController {
         } catch {
           probe = null;
         }
+        if (!isCurrent()) return;
         if (probe && probe.country === expectedCountry) {
           this.tunnelProbeFailures = 0;
           state.traffic.pingMs = probe.pingMs ?? state.traffic.pingMs;
@@ -1174,6 +1360,11 @@ class MeshController {
         }
         this._log("warn", "Aether WARP stopped passing traffic.");
         await this._safeStopEngine();
+        // _safeStopEngine bumps monitorEpoch; only the connection epoch and
+        // live status tell us disconnect/reconnect did not win the race.
+        if (this.connectionEpoch !== connectionEpoch || this.store.state.status !== "connected") {
+          return;
+        }
         // Keep status "connected" so the drop path handles failover.
         await this._handleEngineExit({ message: "Aether WARP stopped passing traffic." });
         return;
@@ -1189,9 +1380,10 @@ class MeshController {
           latencyMs: null,
           colo: null,
           lastChecked: this.now(),
-          error: redact(err?.message || "Health check failed."),
+          error: cleanError(err?.message || "Health check failed.", 140),
         };
       }
+      if (!isCurrent()) return;
       if (!health || !health.nodeId) {
         health = {
           nodeId: live.id,
@@ -1204,18 +1396,47 @@ class MeshController {
       }
       state.health[live.id] = health;
 
+      let tunnelFailed = false;
       if (health.status === "online") {
-        if (Number.isFinite(health.latencyMs)) state.traffic.pingMs = health.latencyMs;
-        if (health.colo) state.traffic.colo = health.colo;
-        this._commit();
-        if (state.settings.smartRoute) await this._probeAlternates(live.id);
-        return;
+        // /health only proves the Worker answers. Also check a real Google 204
+        // through the tunnel, like WARP's trace check, so a relay with broken
+        // DNS or egress is caught instead of leaving the app "connected" dead.
+        let probe = null;
+        try {
+          probe = await this.socksProbe(this.engine.probePort, {
+            timeoutMs: 6000,
+            mode: "connectivity",
+          });
+        } catch {
+          probe = null;
+        }
+        if (!isCurrent()) return;
+        if (probe) {
+          this.tunnelProbeFailures = 0;
+          if (Number.isFinite(health.latencyMs)) state.traffic.pingMs = health.latencyMs;
+          if (health.colo) state.traffic.colo = health.colo;
+          this._commit();
+          if (state.settings.smartRoute) await this._probeAlternates(live.id, isCurrent);
+          return;
+        }
+        this.tunnelProbeFailures += 1;
+        this._log("warn", `${live.name} tunnel check failed (${this.tunnelProbeFailures}/${this.probeFailureLimit}).`);
+        if (this.tunnelProbeFailures < this.probeFailureLimit) {
+          this._commit();
+          return;
+        }
+        tunnelFailed = true;
+      } else {
+        this.tunnelProbeFailures = 0;
       }
 
+      if (!isCurrent()) return;
       state.traffic.upBps = 0;
       state.traffic.downBps = 0;
       this._commit();
-      this._log("warn", `${live.name} stopped answering health checks.`);
+      this._log("warn", tunnelFailed
+        ? `${live.name} stopped passing traffic.`
+        : `${live.name} stopped answering health checks.`);
       if (state.settings.autoFailover) {
         await this._failover({ failedId: live.id, engineDead: false });
       } else {
@@ -1223,7 +1444,7 @@ class MeshController {
         this._commit();
       }
     } finally {
-      this.monitoring = false;
+      if (this.monitorEpoch === epoch) this.monitoring = false;
     }
   }
 
@@ -1286,7 +1507,15 @@ class MeshController {
 
   async shutdown() {
     this._stopMonitor();
+    this._abortAttempts();
     this.tunnelProbeFailures = 0;
+    if (this.transition) {
+      try {
+        await this.transition;
+      } catch {
+        // Already stopping.
+      }
+    }
     if (this.failoverPromise) {
       try {
         await this.failoverPromise;

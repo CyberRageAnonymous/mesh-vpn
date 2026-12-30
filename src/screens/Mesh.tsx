@@ -16,7 +16,7 @@ import type { AddKind, MeshNode, MeshState, NodeHealth, WarpCountry } from "../t
 import type { MeshActions } from "../hooks/useMesh";
 import { Switch } from "../components/Controls";
 import { Flag } from "../components/Flag";
-import { WARP_COUNTRIES, countryName } from "../countries";
+import { WARP_COUNTRIES, countryFromColo, countryName, isCountryCode } from "../countries";
 import { formatPing, nodeHue, nodeInitials, timeAgo } from "../format";
 
 function nodeStatusText(health: NodeHealth | undefined): string {
@@ -397,7 +397,13 @@ export function MeshScreen({
                 selected={state.activeNodeId === warpNode.id}
                 live={state.status === "connected" && state.traffic.activeNodeId === warpNode.id}
                 pingMs={state.status === "connected" && state.traffic.activeNodeId === warpNode.id ? state.traffic.pingMs : null}
-                country={state.status === "connected" && state.traffic.activeNodeId === warpNode.id ? state.traffic.country : null}
+                country={
+                  state.status === "connected" && state.traffic.activeNodeId === warpNode.id
+                    ? isCountryCode(state.traffic.country)
+                      ? state.traffic.country
+                      : countryFromColo(state.traffic.colo)
+                    : null
+                }
                 selectedCountry={state.settings.warpCountry}
                 pickerDisabled={
                   updating ||

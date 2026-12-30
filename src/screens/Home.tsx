@@ -24,8 +24,11 @@ export function HomeScreen({
   onGoMesh: () => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
-  const isConnected = state.status === "connected";
-  const isBusyStatus = state.status === "connecting" || state.status === "disconnecting";
+  // The optimistic status wins for the moment after a tap, so the pill, the
+  // orb and the banner answer instantly instead of after the host's reply.
+  const status = actions.uiStatus;
+  const isConnected = status === "connected";
+  const isBusyStatus = status === "connecting" || status === "disconnecting";
   const hasNodes = state.nodes.length > 0;
 
   // Ticking clock only matters while connected (uptime countdown).
@@ -36,7 +39,7 @@ export function HomeScreen({
     return () => window.clearInterval(t);
   }, [isConnected]);
 
-  const meta = connectionMeta(state.status);
+  const meta = connectionMeta(status);
   const smart = state.settings.smartRoute;
 
   const relays = state.nodes.filter((n) => n.kind !== "warp");
@@ -87,7 +90,8 @@ export function HomeScreen({
       : "Selected relay";
   const showAutoChip = sectionLabel === "Smart route";
 
-  const orbDisabled = state.status === "disconnecting" || actions.isPending("disconnect");
+  // Connecting stays pressable on purpose: a second press cancels it.
+  const orbDisabled = status === "disconnecting" || actions.isPending("disconnect");
   const handleOrbPress = () => {
     if (!hasNodes) {
       onOpenAdd();
@@ -98,7 +102,7 @@ export function HomeScreen({
 
   const orbHelper = !hasNodes
     ? "Add a relay to get started"
-    : relays.length === 0 && state.status === "disconnected"
+    : relays.length === 0 && status === "disconnected"
       ? "Tap to connect with free Aether WARP"
       : meta.helper;
   const orbRoute = !hasNodes
@@ -146,14 +150,14 @@ export function HomeScreen({
           <span>{meta.label}</span>
         </div>
 
-        <ConnectOrb status={state.status} disabled={orbDisabled} onPress={handleOrbPress} />
+        <ConnectOrb status={status} disabled={orbDisabled} onPress={handleOrbPress} />
 
         <div>
           <div className="orb-helper">{orbHelper}</div>
           <div className="orb-route">{orbRoute}</div>
         </div>
 
-        {state.status === "error" && state.traffic.error ? (
+        {status === "error" && state.traffic.error ? (
           <p className="orb-error" role="alert">{state.traffic.error}</p>
         ) : null}
       </div>

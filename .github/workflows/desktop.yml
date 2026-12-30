@@ -5,7 +5,10 @@ name: Desktop builds
 # build.yml so a packaging hiccup can't take down the UI/tests/worker/Android jobs.
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - test
+      - "test-*"
   pull_request:
   workflow_dispatch:
 
@@ -111,6 +114,41 @@ jobs:
       - name: List build output
         shell: bash
         run: ls -lh release/
+
+      # Boot the packaged app in a throwaway profile and round-trip getState
+      # over the real preload/IPC path. Linux has no display on the runner.
+      - name: Smoke test packaged app (Linux)
+        if: matrix.target_arch == 'x64' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          command -v xvfb-run >/dev/null || (sudo apt-get update && sudo apt-get install -y xvfb)
+          xvfb-run -a node scripts/smoke-packaged.mjs
+
+      - name: Smoke test packaged app (Windows)
+        if: matrix.target_arch == 'x64' && runner.os == 'Windows'
+        run: node scripts/smoke-packaged.mjs
+
+      - name: Smoke test packaged app (macOS)
+        if: matrix.target_arch == 'x64' && runner.os == 'macOS'
+        run: node scripts/smoke-packaged.mjs
+
+      # The arm64 macOS build is cross-packaged on the Intel runner, so I can't
+      # launch it here. Check the arm64 binary exists and lipo reports arm64.
+      - name: Check cross-built macOS arm64 bundle
+        if: matrix.target_arch == 'arm64' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="release/mac-arm64/Mesh VPN.app"
+          test -d "$app"
+          binary="$app/Contents/MacOS/Mesh VPN"
+          test -x "$binary"
+          archs="$(lipo -archs "$binary")"
+          echo "arm64 bundle archs: $archs"
+          case "$archs" in
+            *arm64*) ;;
+            *) echo "expected arm64 in $binary, got: $archs"; exit 1 ;;
+          esac
 
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v4

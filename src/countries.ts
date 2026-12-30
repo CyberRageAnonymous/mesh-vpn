@@ -10,7 +10,7 @@ export const WARP_COUNTRIES: WarpCountry[] = [
   "DE", "FR", "SE", "PL", "ES", "IT", "AT", "CH", "BE", "CZ", "DK", "NO",
   "RO", "IE", "LT", "RS", "CA", "AU", "SG", "JP", "IN", "ID",
 ];
-export const WARP_COUNTRY_ERROR = `WARP exit country must be one of ${WARP_COUNTRIES.join(", ")}.`;
+export const WARP_COUNTRY_ERROR = "Choose a supported WARP exit country.";
 
 const CC_RE = /^[A-Z]{2}$/;
 

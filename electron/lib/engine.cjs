@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
-const { redact, tail } = require("./redact.cjs");
+const { cleanError, tail, ERRORS } = require("./redact.cjs");
 const { proxyOnlyMode } = require("./store.cjs");
 const {
   aetherDataDir,
@@ -33,19 +33,45 @@ const {
 
 const READY_TIMEOUT_MS = 8000;
 const WARP_READY_TIMEOUT_MS = 90000;
-// Warm connects reuse the saved gateway. Give it a short leash so a dead
-// peer falls back to a fresh scan instead of hanging.
-const PEER_READY_TIMEOUT_MS = 12000;
+// Warm connects reuse the saved gateway. A dead pin gives up inside this
+// budget so the controller can start a fresh scan without a long stall.
+const PEER_READY_TIMEOUT_MS = 6500;
+const READY_POLL_MS = 40;
 const POLL_INTERVAL_MS = 1000;
 const STOP_TIMEOUT_MS = 3000;
-// Aether's first few hundred milliseconds are CPU-bound: the QUIC handshake,
-// the obfuscation profile and the TLS work all happen before it goes back to
-// waiting on the network. sing-box booting at the same moment steals cycles
-// from it on a small machine and pushes the readiness gate back, so aether
-// gets that window alone. sing-box still finishes long before aether does, and
-// an aether that dies during the wait ends the wait early.
-const AETHER_HEAD_START_MS = 300;
+const CANCELLED_CODE = "MESH_CANCELLED";
+
+function cancelledError() {
+  const err = new Error("Connection cancelled.");
+  err.code = CANCELLED_CODE;
+  return err;
+}
 const USER_AGENT = "MeshVPN/0.1.0";
+// Cloudflare Workers cannot dial Cloudflare IP ranges. Apps with their own
+// DoH/DoT (Chrome Secure DNS, Firefox, Android Private DNS) bypass the port 53
+// hijack, so their requests would hang on 1.1.1.1 instead of using our Google
+// DoH through the relay. Reject them fast so apps fall back to OS DNS.
+// Google DoH (8.8.8.8 / dns.google) works through the relay, so it stays open.
+const RELAY_BLOCKED_DOH_SUFFIXES = [
+  "cloudflare-dns.com",
+  "one.one.one.one",
+  "dns.quad9.net",
+  "opendns.com",
+  "dns.adguard.com",
+  "dns.adguard-dns.com",
+  "dns.nextdns.io",
+  "dns.controld.com",
+];
+const RELAY_BLOCKED_DOH_IPS = [
+  "1.1.1.1/32",
+  "1.0.0.1/32",
+  "9.9.9.9/32",
+  "149.112.112.112/32",
+  "208.67.222.222/32",
+  "208.67.220.220/32",
+  "94.140.14.14/32",
+  "94.140.15.15/32",
+];
 
 function binName() {
   return process.platform === "win32" ? "sing-box.exe" : "sing-box";
@@ -59,7 +85,7 @@ function findBinary() {
   for (const candidate of candidates) {
     if (candidate && fs.existsSync(candidate)) return candidate;
   }
-  throw new Error("sing-box core is missing. Run npm run fetch:core first.");
+  throw new Error(cleanError("Tunnel engine is missing. Reinstall Mesh VPN."));
 }
 
 function pickFreePort() {
@@ -116,8 +142,11 @@ function buildConfig(node, settings = {}, options = {}) {
   const clashPort = Number(options.clashPort ?? process.env.MESH_CLASH_PORT ?? 9099);
   const clashSecret = options.clashSecret || process.env.MESH_CLASH_SECRET || crypto.randomBytes(16).toString("hex");
   const plainWs = process.env.MESH_WS_SCHEME === "ws" || process.env.MESH_TLS === "0";
-  const dohServer = settings.dns === "google" ? "8.8.8.8" : "1.1.1.1";
   const warp = node.kind === "warp";
+  // Cloudflare Workers block outbound TCP to Cloudflare IPs, so a relay can't
+  // reach 1.1.1.1 or any Cloudflare-hosted site. Relays always resolve through
+  // Google DoH; WARP keeps the user's DNS pick.
+  const dohServer = warp && settings.dns !== "google" ? "1.1.1.1" : "8.8.8.8";
 
   let outbound;
   if (warp) {
@@ -163,6 +192,7 @@ function buildConfig(node, settings = {}, options = {}) {
           type: "tun",
           tag: "tun-in",
           address: "172.19.0.1/30",
+          mtu: 1280,
           auto_route: true,
           strict_route: settings.killSwitch !== false,
           stack: "mixed",
@@ -194,11 +224,34 @@ function buildConfig(node, settings = {}, options = {}) {
   // direct through the ip_is_private rule and some Google/QUIC sites broke.
   // hijack-dns hands port 53 to the DoH resolver above, which rides the proxy.
   routeRules.push({ action: "hijack-dns", port: 53 });
+  if (!warp) {
+    // Sniff TLS/HTTP on DoH ports so app DoH requests that already resolved to
+    // an IP can still match the hostname reject rule below.
+    routeRules.push({ action: "sniff", network: "tcp", port: [443, 853] });
+    routeRules.push({
+      action: "reject",
+      network: "tcp",
+      port: [443, 853],
+      domain_suffix: RELAY_BLOCKED_DOH_SUFFIXES,
+    });
+    routeRules.push({
+      action: "reject",
+      network: "tcp",
+      port: [443, 853],
+      ip_cidr: RELAY_BLOCKED_DOH_IPS,
+    });
+  }
   routeRules.push({ ip_is_private: true, outbound: "direct" });
   if (!warp) {
     // The Worker relay is TCP-only, so QUIC/UDP over VLESS just hangs or
     // gets closed. Reject it so apps fall back to TCP right away.
     routeRules.push({ network: "udp", action: "reject" });
+  } else {
+    // QUIC/HTTP3 over Aether's SOCKS5 UDP path is unreliable for nested
+    // tunnels (Google/YouTube and some apps hang or time out). Reject
+    // UDP/443 so clients fall back to TCP/TLS over the tunnel instead.
+    // DNS is already hijacked above, so this only affects QUIC.
+    routeRules.push({ network: "udp", port: 443, action: "reject" });
   }
   // The TUN is IPv4-only. Reject IPv6 literals instead of leaking or
   // blackholing them, and keep DNS to A records only.
@@ -296,6 +349,7 @@ class Engine {
     this.lastPollAt = 0;
     this.apiFailures = 0;
     this.meta = null;
+    this._waiters = new Set();
     this.linuxTun = options.linuxTun || require("./linux-tun.cjs");
     this.readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
     this.warpReadyTimeoutMs = options.warpReadyTimeoutMs ?? WARP_READY_TIMEOUT_MS;
@@ -306,15 +360,60 @@ class Engine {
     return Boolean(this.child) && this.ready;
   }
 
+  _waitForWake(timeoutMs) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this._waiters.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      this._waiters.add(finish);
+    });
+  }
+
+  _wakeWaiters() {
+    for (const finish of [...this._waiters]) finish();
+  }
+
   async start(options) {
     const mark = Date.now();
     this.usedPeer = false;
+    const signal = options.signal || null;
+    const aborted = () => Boolean(signal?.aborted);
     const { node, settings } = options;
     const proxyOnly = options.proxyOnly ?? proxyOnlyMode();
     const warp = node.kind === "warp";
     const exitCountry = warp ? (options.exitCountry ?? settings?.warpCountry ?? DEFAULT_WARP_COUNTRY) : null;
     if (warp && !isWarpCountry(exitCountry)) throw new Error(WARP_COUNTRY_ERROR);
+    if (aborted()) throw cancelledError();
     await this.stop();
+    if (aborted()) throw cancelledError();
+    const onAbort = () => {
+      this._wakeWaiters();
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      return await this._startAttempt(options, {
+        mark,
+        signal,
+        aborted,
+        proxyOnly,
+        warp,
+        exitCountry,
+      });
+    } finally {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async _startAttempt(options, ctx) {
+    const { mark, signal, aborted, proxyOnly, warp, exitCountry } = ctx;
+    const { node, settings } = options;
     this._timing(`stop ${Date.now() - mark}ms`);
     const isTun = !(proxyOnly ?? proxyOnlyMode());
     const sourceBinary = options._binary || findBinary();
@@ -345,6 +444,7 @@ class Engine {
       warp ? pickFreePort() : Promise.resolve(null),
       proxyOnly ? Promise.resolve(null) : pickFreePort(),
     ]);
+    if (aborted()) throw cancelledError();
     const config = buildConfig(node, settings, { proxyOnly, aetherPort, probePort });
     // I skip sing-box check here. Spawning that extra process adds about a
     // second to every connect and the generated config is covered by tests.
@@ -372,7 +472,13 @@ class Engine {
     this.lastPollAt = 0;
     this.apiFailures = 0;
 
-    // Spawn Aether first, then sing-box right away so their boots overlap.
+    // Spawn Aether first, then sing-box right away so their boots overlap. An
+    // earlier build held sing-box back for a fixed 300ms so Aether could have
+    // the machine to itself for its first handshake, but that wait sat in
+    // front of the core and never in front of Aether: Aether is spawned first
+    // and the readiness gate waits on Aether's own socks line (QUIC handshake
+    // plus the exit-loc check), while sing-box answers its Clash API in about
+    // 200ms either way. The sleep could only add time.
     let aetherExitPromise = null;
     let aetherExited = false;
     let aetherExitInfo = null;
@@ -390,9 +496,12 @@ class Engine {
       this.aetherChild = aether;
       // usedPeer stays false until the pinned process actually spawned, so an
       // early config/port failure doesn't trigger a pointless fresh scan.
-      this.usedPeer = peer !== null;
+      aether.once("spawn", () => {
+        if (this.aetherChild === aether) this.usedPeer = peer !== null;
+      });
       aether.on("error", (err) => {
         aetherSpawnError = err;
+        this._wakeWaiters();
         if (this.aetherChild === aether) this.captureAetherOutput(`aether failed to launch: ${err.message}\n`);
       });
       aether.stdout?.on("data", (chunk) => {
@@ -402,21 +511,20 @@ class Engine {
         if (this.aetherChild === aether) this.captureAetherOutput(chunk.toString("utf8"));
       });
       aetherExitPromise = new Promise((resolve) => {
-        aether.once("exit", (code, signal) => resolve({ code, signal }));
+        aether.once("exit", (code, sig) => resolve({ code, signal: sig }));
       });
-      aetherExitPromise.then((result) => { aetherExited = true; aetherExitInfo = result; });
+      aetherExitPromise.then((result) => {
+        aetherExited = true;
+        aetherExitInfo = result;
+        this._wakeWaiters();
+      });
     }
 
-    // Let aether have the machine for its handshake before the core boots.
-    if (aetherExitPromise) {
-      await Promise.race([
-        aetherExitPromise,
-        new Promise((resolve) => {
-          const headStart = setTimeout(resolve, AETHER_HEAD_START_MS);
-          headStart.unref?.();
-        }),
-      ]);
-      this._timing(`aether head start ${Date.now() - mark}ms`);
+    // An abort here tears the freshly spawned Aether down before the core
+    // starts.
+    if (aborted()) {
+      await this.stop();
+      throw cancelledError();
     }
 
     const child = spawn(binary, ["run", "-c", configPath], {
@@ -429,6 +537,7 @@ class Engine {
     let spawnError = null;
     child.on("error", (err) => {
       spawnError = err;
+      this._wakeWaiters();
       this.captureOutput(`core failed to launch: ${err.message}\n`);
     });
     child.stdout?.on("data", (chunk) => {
@@ -444,7 +553,11 @@ class Engine {
 
     let exited = false;
     let coreExitInfo = null;
-    exitPromise.then((result) => { exited = true; coreExitInfo = result; });
+    exitPromise.then((result) => {
+      exited = true;
+      coreExitInfo = result;
+      this._wakeWaiters();
+    });
     this._timing(`spawned ${Date.now() - mark}ms`);
 
     const apiUrl = (endpoint) => `http://127.0.0.1:${config.experimental.clash_api.external_controller.split(":")[1]}${endpoint}`;
@@ -453,12 +566,15 @@ class Engine {
     let coreReady = false;
     let socksReady = !warp;
 
-    while (Date.now() < deadline && !exited && !aetherExited && !spawnError && !aetherSpawnError) {
+    while (Date.now() < deadline && !exited && !aetherExited && !spawnError && !aetherSpawnError && !aborted()) {
       if (!coreReady) {
         try {
+          const requestSignal = signal
+            ? AbortSignal.any([AbortSignal.timeout(400), signal])
+            : AbortSignal.timeout(400);
           const res = await fetch(apiUrl("/version"), {
             headers,
-            signal: AbortSignal.timeout(400),
+            signal: requestSignal,
             cache: "no-store",
           });
           if (res.ok) {
@@ -477,23 +593,24 @@ class Engine {
         if (socksReady) this._timing(`aether ready ${Date.now() - mark}ms`);
       }
       if (coreReady && socksReady) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (aborted()) break;
+      await this._waitForWake(Math.min(READY_POLL_MS, 400));
+    }
+
+    if (aborted()) {
+      await this.stop();
+      throw cancelledError();
     }
 
     if (!coreReady || !socksReady) {
       // Snapshot before stop() clears the buffers and kills our children, so our
       // own SIGTERM never looks like Aether dying before ready.
       const coreExited = exited;
-      const coreExit = coreExitInfo;
       const coreSpawnError = spawnError;
       const coreLogs = this.logBuffer;
       const aetherDied = warp && (aetherExited || Boolean(aetherSpawnError));
-      const aetherExit = aetherExitInfo;
-      const aetherSpawn = aetherSpawnError;
       const coreWasReady = coreReady;
       const socksWasReady = socksReady;
-      const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 350);
-      const coreDetail = aetherLogTail(this.logBuffer, 350);
       const permissionError = /permission|operation not permitted|access is denied|administrator|requires elevation|TUNSETIFF|eperm/i.test(
         `${coreLogs}\n${coreSpawnError?.message || ""}`,
       );
@@ -504,49 +621,49 @@ class Engine {
         warp && !coreExited && !coreSpawnError && (aetherDied || (coreWasReady && !socksWasReady));
       if (!aetherFailed) this.usedPeer = false;
 
-      let setupFailure = null;
       if (isTun && permissionError && canElevate) {
         this.emitLog("info", "Tunnel needs admin rights once. Approve the prompt to give the bundled core TUN access.");
         try {
-          const prepared = await this.linuxTun.prepareTunBinary({ source: sourceBinary, dataDir: this.dataDir });
+          const prepared = await this.linuxTun.prepareTunBinary({ source: sourceBinary, dataDir: this.dataDir, signal });
+          if (aborted()) throw cancelledError();
           if (prepared) return this.start({ ...options, _binary: prepared, _elevated: true });
         } catch (err) {
-          const firstLine = redact(String(err?.message || err || "setup failed").split(/\r?\n/)[0]).trim();
-          setupFailure = firstLine;
-          this.emitLog("warn", `TUN permission setup did not finish: ${firstLine}`);
+          if (aborted() || err?.code === CANCELLED_CODE) throw cancelledError();
+          if (err?.detail) this.emitLog("warn", tail(err.detail, 400));
+          const setupFailure = cleanError(err?.message || err || "setup failed");
+          this.emitLog("warn", `TUN permission setup did not finish: ${setupFailure}`);
+          this.usedPeer = false;
+          throw new Error(ERRORS.admin);
         }
       }
 
-      if (coreSpawnError && !permissionError) {
-        throw new Error(`Could not start tunnel: ${redact(coreSpawnError.message || "core did not start")}`);
-      }
       if (isTun && permissionError) {
-        const parts = [];
-        if (detail) parts.push(detail);
-        if (setupFailure) parts.push(`TUN permission setup did not finish: ${setupFailure}`);
-        throw new Error(`Tunnel needs admin rights. Run Mesh VPN as administrator/root, or use proxy-only mode for testing.${parts.length ? ` (${parts.join("; ")})` : ""}`);
+        throw new Error(ERRORS.admin);
+      }
+      if (coreSpawnError) {
+        throw new Error(ERRORS.startFailed);
       }
       if (coreExited) {
-        const code = coreExit ? (coreExit.code === null ? coreExit.signal : `exit ${coreExit.code}`) : null;
-        throw new Error(`Could not start tunnel: ${coreDetail || "core exited before it was ready"}${code ? ` (${code})` : ""}`);
+        throw new Error("Engine stopped before the tunnel was ready.");
       }
       if (warp && aetherDied) {
-        const code = aetherExit
-          ? (aetherExit.code === null ? aetherExit.signal : `exit ${aetherExit.code}`)
-          : (aetherSpawn?.message || "did not start");
-        throw new Error(redact(`Aether WARP stopped before the tunnel was ready (${code}).${detail ? ` ${detail}` : ""}`));
+        throw new Error("WARP engine stopped before the tunnel was ready.");
       }
       if (warp && coreWasReady && !socksWasReady) {
-        throw new Error(redact(`Aether WARP did not start in time.${detail ? ` ${detail}` : ""}`));
+        throw new Error("WARP did not start in time. Try again.");
       }
-      throw new Error(`Could not start tunnel: ${redact(detail || "engine did not become ready in time")}`);
+      throw new Error("Tunnel did not become ready in time.");
     }
 
+    if (aborted()) {
+      await this.stop();
+      throw cancelledError();
+    }
     this.ready = true;
     this._timing(`engine start total ${Date.now() - mark}ms`);
     // Save the working gateway with its country so the next warm connect can
     // pin it, and a different country never reuses it.
-    if (warp && !usesPsiphon(exitCountry)) rememberPinnedPeer(this.dataDir, exitCountry);
+    if (warp && !usesPsiphon(exitCountry)) rememberPinnedPeer(this.dataDir, exitCountry, peer);
     const probeInbound = config.inbounds.find((inbound) => inbound.tag === "mixed-in");
     this.probePort = probeInbound?.listen_port ?? null;
     this.meta = {
@@ -593,7 +710,10 @@ class Engine {
       const line = rawLine.trim();
       if (!line) continue;
       this.aetherLogBuffer = aetherLogTail(`${this.aetherLogBuffer}\n${line}`, 4000);
-      if (/socks5 server listening/i.test(line)) this.aetherListening = true;
+      if (/socks5 server listening/i.test(line)) {
+        this.aetherListening = true;
+        this._wakeWaiters();
+      }
       const exit = parseAetherExit(line);
       // Drop exit log lines for a rejected country.
       const wrongCountry = Boolean(exit?.country && this.exitCountry && exit.country !== this.exitCountry);
@@ -649,7 +769,7 @@ class Engine {
       if (this.apiFailures >= 4) {
         this.ready = false;
         const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 300);
-        void this._unexpectedExit(this.runId, `Engine stopped responding.${detail ? ` ${detail}` : ""}`, detail);
+        void this._unexpectedExit(this.runId, "Engine stopped responding.", detail);
       }
     }
   }
@@ -668,25 +788,27 @@ class Engine {
   }
 
   async watchExit(exitPromise, runId) {
-    const result = await exitPromise;
+    await exitPromise;
     if (this.stopping || this.runId !== runId || this.exitReportedRunId === runId) return;
     const detail = aetherLogTail(`${this.logBuffer}\n${this.aetherLogBuffer}`, 350);
-    const code = result.code === null ? result.signal : `exit ${result.code}`;
-    await this._unexpectedExit(runId, `Engine stopped unexpectedly (${code}).${detail ? ` ${detail}` : ""}`, detail);
+    await this._unexpectedExit(runId, "Engine stopped unexpectedly.", detail);
   }
 
   async watchAetherExit(exitPromise, runId) {
-    const result = await exitPromise;
+    await exitPromise;
     if (this.stopping || this.runId !== runId || this.exitReportedRunId === runId) return;
     const detail = aetherLogTail(this.aetherLogBuffer, 350);
-    const code = result.code === null ? result.signal : `exit ${result.code}`;
-    await this._unexpectedExit(runId, `Aether WARP stopped unexpectedly (${code}).${detail ? ` ${detail}` : ""}`, detail);
+    await this._unexpectedExit(runId, "WARP engine stopped unexpectedly.", detail);
   }
 
   async stop() {
     const child = this.child;
     const aetherChild = this.aetherChild;
     this.stopping = true;
+    // Invalidate watchers for this run so an intentional stop never looks like
+    // an unexpected exit after stopping flips back to false.
+    this.runId += 1;
+    this._wakeWaiters();
     this.ready = false;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);

@@ -5,7 +5,17 @@ set -euo pipefail
 # Requires: node/npm deps installed in worker/, curl, python3, sing-box binary.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SING_BOX="${SING_BOX:-/tmp/mesh-bin/sing-box-1.14.11-linux-amd64/sing-box}"
+if [[ -z "${SING_BOX:-}" ]]; then
+  for candidate in \
+    "$ROOT_DIR/../resources/bin/sing-box" \
+    "/tmp/mesh-bin/sing-box-1.14.11-linux-amd64/sing-box"; do
+    if [[ -x "$candidate" ]]; then
+      SING_BOX="$candidate"
+      break
+    fi
+  done
+fi
+SING_BOX="${SING_BOX:-$ROOT_DIR/../resources/bin/sing-box}"
 WRANGLER_PORT="${WRANGLER_PORT:-8787}"
 SOCKS_PORT="${SOCKS_PORT:-17890}"
 UUID="${UUID:-11111111-2222-3333-4444-555555555555}"
@@ -174,5 +184,9 @@ if [[ $BAD_STATUS -eq 0 ]]; then
   exit 1
 fi
 echo "[e2e] invalid UUID request failed as expected (curl exit $BAD_STATUS)"
+
+echo "[e2e] direct VLESS handshake checks"
+UUID="$UUID" BAD_UUID="$BAD_UUID" WRANGLER_PORT="$WRANGLER_PORT" WS_PATH="$WS_PATH" \
+  node "$ROOT_DIR/test/e2e-handshake.mjs"
 
 echo "[e2e] done"

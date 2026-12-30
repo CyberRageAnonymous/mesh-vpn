@@ -23,6 +23,15 @@ export class VlessParseError extends Error {
   }
 }
 
+// A WebSocket transport can split the VLESS header across frames. Callers
+// should buffer another frame before treating a short buffer as a bad request.
+export class VlessIncompleteHeaderError extends VlessParseError {
+  constructor(message: string) {
+    super(message);
+    this.name = "VlessIncompleteHeaderError";
+  }
+}
+
 const MAX_HEADER_SIZE = 8192;
 
 function bytesToUuid(bytes: Uint8Array): string {
@@ -60,11 +69,7 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
   // Smallest possible header: ver + uuid + addonsLen + cmd + port + atyp.
   // The address itself still has to be present, checked per type below.
   if (data.byteLength < 22) {
-    throw new VlessParseError("header too short");
-  }
-  if (data.byteLength > MAX_HEADER_SIZE) {
-    // Only checks the buffer it got. Callers should cap reads too; a valid
-    // header is always much smaller than this.
+    throw new VlessIncompleteHeaderError("header too short");
   }
 
   let offset = 0;
@@ -85,16 +90,16 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
 
   const headerSoFar = offset + addonsLen + 1 + 2 + 1; // addons + cmd + port + atyp
   if (data.byteLength < headerSoFar) {
-    throw new VlessParseError("header truncated in addons");
+    throw new VlessIncompleteHeaderError("header truncated in addons");
   }
-  if (addonsLen > 255 || offset + addonsLen > MAX_HEADER_SIZE) {
+  if (offset + addonsLen > MAX_HEADER_SIZE) {
     throw new VlessParseError("addons too large");
   }
   // Skip addons. Mesh does not use them.
   offset += addonsLen;
 
   if (offset >= data.byteLength) {
-    throw new VlessParseError("missing command");
+    throw new VlessIncompleteHeaderError("missing command");
   }
   const command = data[offset] as VlessCommand;
   offset += 1;
@@ -103,7 +108,7 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
   }
 
   if (offset + 2 > data.byteLength) {
-    throw new VlessParseError("missing port");
+    throw new VlessIncompleteHeaderError("missing port");
   }
   const port = (data[offset] << 8) | data[offset + 1];
   offset += 2;
@@ -112,7 +117,7 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
   }
 
   if (offset >= data.byteLength) {
-    throw new VlessParseError("missing address type");
+    throw new VlessIncompleteHeaderError("missing address type");
   }
   const addressType = data[offset];
   offset += 1;
@@ -121,14 +126,14 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
   if (addressType === 1) {
     // IPv4
     if (offset + 4 > data.byteLength) {
-      throw new VlessParseError("truncated ipv4 address");
+      throw new VlessIncompleteHeaderError("truncated ipv4 address");
     }
     address = Array.from(data.slice(offset, offset + 4)).join(".");
     offset += 4;
   } else if (addressType === 2) {
     // Domain: length-prefixed
     if (offset >= data.byteLength) {
-      throw new VlessParseError("missing domain length");
+      throw new VlessIncompleteHeaderError("missing domain length");
     }
     const domainLen = data[offset];
     offset += 1;
@@ -136,14 +141,14 @@ export function parseVlessHeader(buffer: ArrayBuffer | Uint8Array): VlessRequest
       throw new VlessParseError("empty domain");
     }
     if (offset + domainLen > data.byteLength) {
-      throw new VlessParseError("truncated domain");
+      throw new VlessIncompleteHeaderError("truncated domain");
     }
     address = new TextDecoder().decode(data.slice(offset, offset + domainLen));
     offset += domainLen;
   } else if (addressType === 3) {
     // IPv6: 16 bytes
     if (offset + 16 > data.byteLength) {
-      throw new VlessParseError("truncated ipv6 address");
+      throw new VlessIncompleteHeaderError("truncated ipv6 address");
     }
     const parts: string[] = [];
     for (let i = 0; i < 16; i += 2) {

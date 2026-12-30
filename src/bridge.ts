@@ -93,11 +93,14 @@ class MeshBridge {
     const request = { id, method, params };
 
     return new Promise<T>((resolve, reject) => {
+      // Connects can wait on the VPN consent prompt, a Smart Route scan, the
+      // pinned-then-fresh Aether fallback and the tunnel probe. Hosts push
+      // state events in the meantime, so I don't call a late reply dead.
       const timer = window.setTimeout(() => {
         if (this.pending.delete(id)) {
           reject(new Error("The host did not answer in time. Try again."));
         }
-      }, 90_000);
+      }, 300_000);
 
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,

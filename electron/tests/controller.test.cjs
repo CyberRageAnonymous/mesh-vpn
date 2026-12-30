@@ -159,6 +159,7 @@ test("getState returns the contract shape", async (t) => {
   const state = await controller.handle("getState", {});
   assert.equal(state.version, "0.1.0");
   assert.equal(state.platform, "linux");
+  assert.ok(state.logs.some((l) => l.level === "info" && l.message === "Mesh VPN 0.1.0 (linux) started."));
   assert.equal(state.status, "disconnected");
   assert.deepEqual(state.nodes, [BUILTIN_WARP_NODE]);
   assert.equal(state.activeNodeId, "aether-warp");
@@ -216,8 +217,10 @@ test("a failed fresh scan is not retried a second time", async (t) => {
   assert.equal(engine.startCalls.length, 2);
   assert.equal(engine.startCalls[1].usePeer, false);
   assert.equal(state.logs.filter((l) => /scanning fresh/.test(l.message)).length, 1);
-  assert.match(state.traffic.error, /did not start in time/);
-  assert.match(state.traffic.error, /Fresh scan: Could not reach the WARP network/);
+  // The UI only gets the short fresh error; the failed pin stays in logs.
+  assert.equal(state.traffic.error, "Could not reach the WARP network.");
+  assert.ok(state.logs.some((l) => /did not start in time/.test(l.message)));
+  assert.ok(state.logs.some((l) => /Could not reach the WARP network\./.test(l.message)));
 });
 
 test("a normal start failure does not trigger a fresh scan", async (t) => {
@@ -903,7 +906,7 @@ test("engine errors reset the WARP note", async (t) => {
   engine.nextError = new Error("Aether WARP engine is missing. Reinstall Mesh VPN or add a relay.");
   const state = await controller.connect({ nodeId: "aether-warp" });
   assert.equal(state.status, "error");
-  assert.match(state.traffic.error, /Aether WARP engine is missing/);
+  assert.equal(state.traffic.error, "WARP engine is missing. Reinstall Mesh VPN or add a relay.");
   assert.equal(state.engine.note, null);
   assert.equal(state.engine.ready, false);
 });
@@ -936,9 +939,9 @@ test("WARP connect verifies the tunnel through probePort and stores real ping, c
   assert.equal(calls.probes[0].opts.timeoutMs, 3000);
 });
 
-test("relay connect verifies the tunnel through probePort and fills missing colo from the probe", async (t) => {
+test("relay connect verifies with the connectivity probe because Workers cannot reach Cloudflare trace", async (t) => {
   const { controller, engine, calls } = setup(t, {
-    socksProbe: async () => ({ pingMs: 55, country: "NL", colo: "AMS" }),
+    socksProbe: async () => ({ pingMs: 55, country: null, colo: null }),
   });
   const relay = await addRelay(controller, "Relay");
   await controller.selectNode({ nodeId: relay.id });
@@ -946,10 +949,11 @@ test("relay connect verifies the tunnel through probePort and fills missing colo
   assert.equal(state.status, "connected");
   assert.equal(state.traffic.activeNodeId, relay.id);
   assert.equal(state.traffic.pingMs, 55);
-  assert.equal(state.traffic.country, "NL");
-  assert.equal(state.traffic.colo, "AMS");
+  assert.equal(state.traffic.country, null);
+  assert.equal(state.traffic.colo, null);
   assert.equal(calls.probes.length, 1);
   assert.equal(calls.probes[0].port, engine.probePort);
+  assert.equal(calls.probes[0].opts.mode, "connectivity");
 });
 
 test("connect fails with a clear error and stops the engine when every tunnel probe fails", async (t) => {
@@ -1107,6 +1111,42 @@ test("relay monitor tick updates pingMs and colo from health", async (t) => {
   assert.equal(state.traffic.colo, "LHR");
 });
 
+test("three failed relay tunnel checks fail over even when /health still answers", async (t) => {
+  let tunnelBroken = false;
+  let controller;
+  const env = setup(t, {
+    latencies: { "fast.example.workers.dev": 20, "backup.example.workers.dev": 60 },
+    socksProbe: async (port, opts) => {
+      if (tunnelBroken && opts?.mode === "connectivity" && controller.store.state.activeNodeId !== backupId) {
+        throw new Error("tunnel probe timed out.");
+      }
+      return { pingMs: 55, country: null, colo: null };
+    },
+  });
+  controller = env.controller;
+  const { engine } = env;
+  let backupId;
+  const fast = await addRelay(controller, "Fast", "fast.example.workers.dev");
+  const backup = await addRelay(controller, "Backup", "backup.example.workers.dev");
+  backupId = backup.id;
+  await controller.connect();
+  assert.equal(controller.snapshot().traffic.activeNodeId, fast.id);
+
+  tunnelBroken = true;
+  await controller._monitorTick();
+  assert.equal(controller.tunnelProbeFailures, 1);
+  assert.equal(controller.snapshot().status, "connected");
+  await controller._monitorTick();
+  assert.equal(controller.tunnelProbeFailures, 2);
+  await controller._monitorTick();
+
+  const state = controller.snapshot();
+  assert.equal(state.status, "connected");
+  assert.equal(state.activeNodeId, backup.id);
+  assert.equal(engine.startCalls.at(-1).node.id, backup.id);
+  assert.ok(state.logs.some((l) => /Fast stopped passing traffic/.test(l.message)));
+});
+
 test("testNodes updates live pingMs for the connected relay", async (t) => {
   const { controller } = setup(t, {
     latencies: { "fast.example.workers.dev": 20 },
@@ -1213,7 +1253,7 @@ test("warpCountry setting validates, persists and logs without restarting a rela
   for (const bad of ["RU", "ZZ", "", null, 7, "nl"]) {
     await assert.rejects(
       () => controller.updateSettings({ patch: { warpCountry: bad } }),
-      (err) => err.message === "WARP exit country must be one of NL, GB, FI, US, IR, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID.",
+      (err) => err.message === "Choose a supported WARP exit country.",
     );
   }
   assert.equal(controller.snapshot().settings.warpCountry, "NL");
@@ -1287,18 +1327,18 @@ test("WARP connect rejects a mismatched or unknown exit country", async (t) => {
   });
   let state = await controller.connect({ nodeId: "aether-warp" });
   assert.equal(state.status, "error");
-  assert.equal(state.traffic.error, "Aether WARP exited in GB instead of NL.");
+  assert.equal(state.traffic.error, "WARP exited in GB instead of NL.");
   assert.equal(state.traffic.country, null);
   assert.equal(state.traffic.colo, null);
   assert.equal(state.engine.ready, false);
   assert.equal(engine.isRunning(), false);
   assert.equal(calls.probes.length, 3);
-  assert.ok(state.logs.some((l) => l.level === "error" && l.message.includes("Aether WARP exited in GB instead of NL.")));
+  assert.ok(state.logs.some((l) => l.level === "error" && l.message.includes("WARP exited in GB instead of NL.")));
 
   controller.socksProbe = async () => ({ pingMs: 55, country: null, colo: "AMS" });
   state = await controller.connect({ nodeId: "aether-warp" });
   assert.equal(state.status, "error");
-  assert.equal(state.traffic.error, "Aether WARP exited in an unknown country instead of NL.");
+  assert.equal(state.traffic.error, "WARP exited in an unknown country instead of NL.");
 });
 
 test("WARP monitor counts exit-country mismatches as failed checks and drops after the limit", async (t) => {
@@ -1328,6 +1368,96 @@ test("WARP monitor counts exit-country mismatches as failed checks and drops aft
   assert.equal(state.traffic.error, "Aether WARP stopped passing traffic.");
   assert.equal(state.traffic.country, null);
   assert.equal(engine.isRunning(), false);
+});
+
+test("disconnect during an in-flight relay monitor probe never fails over or restarts", async (t) => {
+  const { controller, engine } = setup(t, {
+    latencies: { "fast.example.workers.dev": 20, "backup.example.workers.dev": 40 },
+  });
+  const fast = await addRelay(controller, "Fast", "fast.example.workers.dev");
+  await addRelay(controller, "Backup", "backup.example.workers.dev");
+  await controller.selectNode({ nodeId: fast.id });
+  await controller.connect();
+  assert.equal(controller.snapshot().status, "connected");
+  const starts = engine.startCalls.length;
+
+  controller.tunnelProbeFailures = controller.probeFailureLimit - 1;
+  let releaseProbe;
+  let markEntered;
+  const entered = new Promise((resolve) => { markEntered = resolve; });
+  controller.probeNode = async (node) => {
+    markEntered();
+    await new Promise((resolve) => { releaseProbe = resolve; });
+    return makeHealth(node.id, { online: false });
+  };
+
+  const tick = controller._monitorTick();
+  await entered;
+  const disconnecting = controller.disconnect();
+  releaseProbe();
+  await tick;
+  const state = await disconnecting;
+  assert.equal(state.status, "disconnected");
+  assert.equal(state.traffic.status, "disconnected");
+  assert.equal(engine.startCalls.length, starts);
+  assert.equal(engine.isRunning(), false);
+  assert.equal(state.logs.some((l) => /Looking for a backup relay/.test(l.message)), false);
+});
+
+test("a monitor probe from a disconnected session cannot touch the new connection", async (t) => {
+  const { controller, engine } = setup(t);
+  await controller.connect({ nodeId: "aether-warp" });
+
+  let holdProbe = false;
+  let releaseProbe;
+  let markEntered;
+  const entered = new Promise((resolve) => { markEntered = resolve; });
+  controller.socksProbe = async () => {
+    if (holdProbe) {
+      markEntered();
+      await new Promise((resolve) => { releaseProbe = resolve; });
+      return { pingMs: 10, country: "GB", colo: "LHR" };
+    }
+    return { pingMs: 42, country: "NL", colo: "AMS" };
+  };
+
+  holdProbe = true;
+  const staleTick = controller._monitorTick();
+  await entered;
+  holdProbe = false;
+  await controller.disconnect();
+  const reconnected = await controller.connect({ nodeId: "aether-warp" });
+  assert.equal(reconnected.status, "connected");
+  assert.equal(engine.startCalls.length, 2);
+
+  releaseProbe();
+  await staleTick;
+  const state = controller.snapshot();
+  assert.equal(state.status, "connected");
+  assert.equal(state.traffic.country, "NL");
+  assert.equal(state.traffic.colo, "AMS");
+  assert.equal(state.traffic.pingMs, 42);
+  assert.equal(controller.tunnelProbeFailures, 0);
+});
+
+test("changing warpCountry does not reconnect after a disconnect lands while waiting", async (t) => {
+  const { controller, engine } = setup(t);
+  await controller.connect({ nodeId: "aether-warp" });
+  const starts = engine.startCalls.length;
+
+  let release;
+  const pendingFailover = new Promise((resolve) => { release = resolve; });
+  controller.failoverPromise = pendingFailover;
+  const updating = controller.updateSettings({ patch: { warpCountry: "FI" } });
+  const disconnecting = controller.disconnect();
+  release();
+  await updating;
+  const state = await disconnecting;
+  controller.failoverPromise = null;
+
+  assert.equal(state.status, "disconnected");
+  assert.equal(controller.store.state.settings.warpCountry, "FI");
+  assert.equal(engine.startCalls.length, starts);
 });
 
 test("connect timing knobs default to snappy but safe values", () => {
@@ -1412,4 +1542,65 @@ test("a relay that fails tunnel verification is re-tested on the next smart conn
   assert.equal(calls.tested, 2, "the failed relay must be tested again");
   assert.equal(state.activeNodeId, fast.id);
   assert.equal(state.traffic.activeNodeId, fast.id);
+});
+
+test("disconnect aborts a slow engine start and never lands connected", async (t) => {
+  const { controller, engine, events } = setup(t);
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  engine.start = (options) =>
+    new Promise((_resolve, reject) => {
+      engine.startCalls.push(options);
+      markStarted();
+      options.signal.addEventListener(
+        "abort",
+        () => {
+          const err = new Error("cancelled");
+          err.code = "MESH_CANCELLED";
+          reject(err);
+        },
+        { once: true },
+      );
+    });
+
+  const pending = controller.connect();
+  await started;
+  assert.equal(controller.snapshot().status, "connecting");
+
+  const state = await controller.disconnect();
+  await pending;
+  assert.equal(state.status, "disconnected");
+  assert.equal(state.traffic.status, "disconnected");
+  assert.equal(state.engine.ready, false);
+  assert.equal(controller.snapshot().status, "disconnected");
+  assert.equal(controller.snapshot().traffic.error, null);
+  assert.equal(events.some((e) => e.type === "state" && e.state.status === "connected"), false);
+});
+
+test("disconnect aborts a slow tunnel verification probe", async (t) => {
+  let markProbe;
+  const probeStarted = new Promise((resolve) => { markProbe = resolve; });
+  const { controller, engine, calls } = setup(t, {
+    socksProbe: () => {
+      markProbe();
+      return new Promise(() => {});
+    },
+  });
+  const relay = await addRelay(controller, "Relay");
+  await controller.selectNode({ nodeId: relay.id });
+
+  const pending = controller.connect();
+  await probeStarted;
+  assert.equal(controller.snapshot().status, "connecting");
+  assert.equal(calls.probes.length, 1);
+  assert.equal(calls.probes[0].opts.mode, "connectivity");
+
+  const state = await controller.disconnect();
+  await pending;
+  assert.equal(state.status, "disconnected");
+  assert.equal(state.traffic.status, "disconnected");
+  assert.equal(state.engine.ready, false);
+  assert.equal(engine.isRunning(), false);
+  assert.equal(controller.snapshot().status, "disconnected");
+  assert.equal(controller.snapshot().traffic.error, null);
 });

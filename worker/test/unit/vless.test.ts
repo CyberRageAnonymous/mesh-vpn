@@ -4,6 +4,7 @@ import {
   makeVlessResponseHeader,
   parseUuidList,
   parseVlessHeader,
+  VlessIncompleteHeaderError,
   VlessParseError,
 } from "../../src/vless";
 
@@ -109,6 +110,26 @@ describe("parseVlessHeader", () => {
     expect(Array.from(req.payload)).toEqual([9, 8, 7]);
   });
 
+  it("skips maximum-length addons", () => {
+    const addons = new Uint8Array(255).fill(0x7f);
+    const buf = buildHeader({ addons, payload: new Uint8Array([42]) });
+    const req = parseVlessHeader(buf);
+    expect(req.headerLength).toBe(1 + 16 + 1 + 255 + 1 + 2 + 1 + 4);
+    expect(Array.from(req.payload)).toEqual([42]);
+  });
+
+  it("rejects huge addons length with truncated body", () => {
+    const buf = buildHeader({ addons: new Uint8Array(255) });
+    expect(() => parseVlessHeader(buf.slice(0, 40))).toThrow(VlessParseError);
+  });
+
+  it("accepts a large initial payload after a small header", () => {
+    const payload = new Uint8Array(16384).fill(0x41);
+    const buf = buildHeader({ payload });
+    const req = parseVlessHeader(buf);
+    expect(req.payload.byteLength).toBe(payload.byteLength);
+  });
+
   it("rejects truncated header", () => {
     expect(() => parseVlessHeader(new Uint8Array([0, 1, 2]))).toThrow(VlessParseError);
   });
@@ -148,6 +169,20 @@ describe("parseVlessHeader", () => {
   it("rejects empty domain", () => {
     const buf = buildHeader({ atyp: 2, address: new Uint8Array([0]) });
     expect(() => parseVlessHeader(buf)).toThrow(/empty domain/);
+  });
+
+  it("distinguishes split frames from invalid headers", () => {
+    const full = buildHeader({
+      atyp: 2,
+      address: new Uint8Array([11, ...new TextEncoder().encode("example.com")]),
+      payload: new Uint8Array([1, 2, 3]),
+    });
+    for (const cut of [1, 10, 20, 33]) {
+      expect(() => parseVlessHeader(full.slice(0, cut))).toThrow(VlessIncompleteHeaderError);
+    }
+    expect(() => parseVlessHeader(buildHeader({ version: 9 }))).not.toThrow(VlessIncompleteHeaderError);
+    expect(() => parseVlessHeader(buildHeader({ command: 9 }))).not.toThrow(VlessIncompleteHeaderError);
+    expect(() => parseVlessHeader(buildHeader({ port: 0 }))).not.toThrow(VlessIncompleteHeaderError);
   });
 });
 

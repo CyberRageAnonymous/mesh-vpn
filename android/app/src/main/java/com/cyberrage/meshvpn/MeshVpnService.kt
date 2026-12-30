@@ -31,9 +31,9 @@ import java.util.concurrent.TimeUnit
 // dying service can't crash the app.
 object EngineBus {
     interface Listener {
-        fun onEngineStarted(nodeId: String)
-        fun onEngineFailed(nodeId: String, message: String)
-        fun onEngineStopped(nodeId: String?)
+        fun onEngineStarted(nodeId: String, startToken: Long)
+        fun onEngineFailed(nodeId: String, message: String, startToken: Long)
+        fun onEngineStopped(nodeId: String?, startToken: Long)
         fun onEngineDropped(nodeId: String, message: String)
         fun onEngineColo(nodeId: String, colo: String, country: String?) {
         }
@@ -42,23 +42,23 @@ object EngineBus {
     @Volatile
     var listener: Listener? = null
 
-    fun started(nodeId: String) {
+    fun started(nodeId: String, startToken: Long) {
         try {
-            listener?.onEngineStarted(nodeId)
+            listener?.onEngineStarted(nodeId, startToken)
         } catch (_: Throwable) {
         }
     }
 
-    fun failed(nodeId: String, message: String) {
+    fun failed(nodeId: String, message: String, startToken: Long) {
         try {
-            listener?.onEngineFailed(nodeId, message)
+            listener?.onEngineFailed(nodeId, message, startToken)
         } catch (_: Throwable) {
         }
     }
 
-    fun stopped(nodeId: String?) {
+    fun stopped(nodeId: String?, startToken: Long) {
         try {
-            listener?.onEngineStopped(nodeId)
+            listener?.onEngineStopped(nodeId, startToken)
         } catch (_: Throwable) {
         }
     }
@@ -88,8 +88,12 @@ class MeshVpnService : VpnService() {
         const val EXTRA_NODE = "node"
         const val EXTRA_DNS = "dns"
         const val EXTRA_WARP_COUNTRY = "warpCountry"
+        const val EXTRA_START_EPOCH = "startEpoch"
+        const val EXTRA_START_TOKEN = "startToken"
         const val CHANNEL_ID = "mesh_vpn"
         const val NOTIF_ID = 1001
+        private val lifecycleLock = Any()
+        private var stopEpoch = 0L
         private val AETHER_COLO_RE = Regex("""\bvia\s+([A-Z]{3})\b""")
         private val AETHER_EXIT_RE = Regex("""(?:gool|masque)\s+exit:\s*[^,\r\n]+,\s*([A-Z]{2})\s+via\s+([A-Z]{3})\b""")
         private const val AETHER_READY_TIMEOUT_MS = 90_000L
@@ -115,9 +119,17 @@ class MeshVpnService : VpnService() {
         @Volatile
         private var instance: MeshVpnService? = null
 
-        fun requestLiveStart(nodeJson: String, dns: String, warpCountry: String): Boolean {
+        fun currentStopEpoch(): Long = synchronized(lifecycleLock) { stopEpoch }
+
+        fun requestLiveStart(
+            nodeJson: String,
+            dns: String,
+            warpCountry: String,
+            startToken: Long,
+            startEpoch: Long,
+        ): Boolean {
             val service = instance ?: return false
-            return service.submitLiveStart(nodeJson, dns, warpCountry)
+            return service.submitLiveStart(nodeJson, dns, warpCountry, startToken, startEpoch)
         }
 
         fun requestBlock(): Boolean {
@@ -126,8 +138,12 @@ class MeshVpnService : VpnService() {
         }
 
         fun requestStop(): Boolean {
-            val service = instance ?: return false
-            return service.submitStop()
+            val service = instance
+            if (service != null) return service.submitStop()
+            // No service yet: still invalidate any start intent already on its
+            // way to Android so it can't bring a tunnel up behind a cancel.
+            synchronized(lifecycleLock) { stopEpoch += 1 }
+            return false
         }
     }
 
@@ -143,6 +159,8 @@ class MeshVpnService : VpnService() {
     private var hevStarted = false
     private var foregroundStarted = false
     private var stoppedNotified = true
+    @Volatile
+    private var engineStartToken = 0L
 
     @Volatile
     private var shuttingDown = false
@@ -218,18 +236,24 @@ class MeshVpnService : VpnService() {
             val nodeJson = intent.getStringExtra(EXTRA_NODE)
             val dns = intent.getStringExtra(EXTRA_DNS) ?: "cloudflare"
             val warpCountry = intent.getStringExtra(EXTRA_WARP_COUNTRY) ?: DEFAULT_WARP_COUNTRY
+            val startEpoch = intent.getLongExtra(EXTRA_START_EPOCH, currentStopEpoch())
+            val startToken = intent.getLongExtra(EXTRA_START_TOKEN, 0L)
             val node = try {
                 nodeJson?.let { nodeFromJson(JSONObject(it)) }
             } catch (_: Exception) {
                 null
             }
             if (node == null) {
+                engineStartToken = startToken
                 stoppedNotified = false
-                EngineBus.failed("", "Could not read the relay configuration.")
+                EngineBus.failed("", "Could not read the relay configuration.", startToken)
                 finishService(null)
                 return START_NOT_STICKY
             }
-            executor.execute { startEngine(node, dns, warpCountry) }
+            executor.execute {
+                engineStartToken = startToken
+                startEngine(node, dns, warpCountry, startEpoch, startToken)
+            }
         } else if (action == ACTION_BLOCK) {
             submitBlock()
         } else if (action == ACTION_STOP) {
@@ -275,8 +299,16 @@ class MeshVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun submitLiveStart(nodeJson: String, dns: String, warpCountry: String): Boolean {
-        if (shuttingDown) return false
+    private fun submitLiveStart(
+        nodeJson: String,
+        dns: String,
+        warpCountry: String,
+        startToken: Long,
+        startEpoch: Long,
+    ): Boolean {
+        synchronized(lifecycleLock) {
+            if (shuttingDown || stopEpoch != startEpoch) return false
+        }
         return try {
             mainHandler.post {
                 if (foregroundStarted) {
@@ -286,6 +318,7 @@ class MeshVpnService : VpnService() {
                 }
             }
             executor.execute {
+                engineStartToken = startToken
                 val node = try {
                     nodeFromJson(JSONObject(nodeJson))
                 } catch (_: Exception) {
@@ -293,11 +326,11 @@ class MeshVpnService : VpnService() {
                 }
                 if (node == null) {
                     stoppedNotified = false
-                    EngineBus.failed("", "Could not read the relay configuration.")
+                    EngineBus.failed("", "Could not read the relay configuration.", startToken)
                     finishService(null)
                     return@execute
                 }
-                startEngine(node, dns, warpCountry)
+                startEngine(node, dns, warpCountry, startEpoch, startToken)
             }
             true
         } catch (_: Throwable) {
@@ -321,7 +354,10 @@ class MeshVpnService : VpnService() {
     }
 
     private fun submitStop(): Boolean {
-        shuttingDown = true
+        synchronized(lifecycleLock) {
+            shuttingDown = true
+            stopEpoch += 1
+        }
         return try {
             executor.execute {
                 val stoppedId = runningNodeId ?: activeNodeId
@@ -337,8 +373,36 @@ class MeshVpnService : VpnService() {
 
     // ---- engine lifecycle --------------------------------------------------
 
-    private fun startEngine(node: MeshNode, dnsSetting: String, warpCountry: String) {
-        shuttingDown = false
+    private fun startEngine(
+        node: MeshNode,
+        dnsSetting: String,
+        warpCountry: String,
+        startEpoch: Long,
+        startToken: Long,
+    ) {
+        engineStartToken = startToken
+        fun startAborted(): Boolean = synchronized(lifecycleLock) {
+            shuttingDown || stopEpoch != startEpoch
+        }
+        // A stop queued before this task runs wins, even if the start intent
+        // was already delivered. Otherwise a quick cancel can spawn a tunnel
+        // behind the controller's back.
+        val aborted = synchronized(lifecycleLock) {
+            if (stopEpoch != startEpoch) {
+                true
+            } else {
+                shuttingDown = false
+                false
+            }
+        }
+        if (aborted) {
+            // Stop tasks may have run before this start task and already
+            // emitted a tokenless stop. Force one for this start token so the
+            // controller can unblock its cancel path.
+            stoppedNotified = false
+            finishService(null, startToken)
+            return
+        }
         stoppedNotified = false
         stopEngineInternal(closeTun = true)
         aetherStopping = false
@@ -361,13 +425,13 @@ class MeshVpnService : VpnService() {
         if (node.kind == "warp") {
             val binary = File(applicationInfo.nativeLibraryDir, "libaether.so")
             if (!binary.exists()) {
-                failStart(node.id, "Aether WARP engine is missing in this build. Reinstall Mesh VPN or use a relay.")
+                failStart(node.id, AETHER_MISSING_ERROR)
                 return
             }
             try {
                 aetherPort = spawnAether(node, binary, warpCountry)
             } catch (err: Throwable) {
-                failStart(node.id, "Could not start Aether WARP: ${redact(err.message ?: "unknown error")}")
+                failStart(node.id, aetherSpawnFailure(err))
                 return
             }
         }
@@ -386,7 +450,8 @@ class MeshVpnService : VpnService() {
             hevFile.writeText(hevYaml)
             activeSocksPort = socksPort
         } catch (err: Throwable) {
-            failStart(node.id, "Could not prepare the tunnel: ${redact(err.message ?: "unknown error")}")
+            Log.w("MeshCore", "prepare tunnel failed: ${redact(err.message ?: "unknown error")}")
+            failStart(node.id, START_FAILED_ERROR)
             return
         }
 
@@ -398,7 +463,13 @@ class MeshVpnService : VpnService() {
                 .addAddress(TUN_IPV6_ADDRESS, TUN_IPV6_PREFIX)
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0)
-                .addDnsServer(dnsServerFor(dnsSetting))
+                // Relays resolve through Google DoH 8.8.8.8 because Workers
+                // cannot dial Cloudflare IPs; WARP keeps the user's pick.
+                .addDnsServer(if (node.kind == "warp") dnsServerFor(dnsSetting) else "8.8.8.8")
+            builder.setBlocking(true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
             try {
                 builder.addDisallowedApplication(packageName)
             } catch (_: Exception) {
@@ -406,11 +477,12 @@ class MeshVpnService : VpnService() {
             }
             builder.establish()
         } catch (err: Throwable) {
-            failStart(node.id, "Android did not allow the VPN interface: ${redact(err.message ?: "permission denied")}")
+            Log.w("MeshCore", "VPN interface failed: ${redact(err.message ?: "permission denied")}")
+            failStart(node.id, START_FAILED_ERROR)
             return
         }
         if (pfd == null) {
-            failStart(node.id, "Android did not allow the VPN interface. Check VPN permission and try again.")
+            failStart(node.id, START_FAILED_ERROR)
             return
         }
         tun = pfd
@@ -423,7 +495,8 @@ class MeshVpnService : VpnService() {
                 xray.stopLoop()
             } catch (_: Throwable) {
             }
-            failStart(node.id, "Could not start the tunnel core: ${redact(err.message ?: "unknown error")}")
+            Log.w("MeshCore", "tunnel core failed: ${redact(err.message ?: "unknown error")}")
+            failStart(node.id, START_FAILED_ERROR)
             return
         }
         core = xray
@@ -437,7 +510,7 @@ class MeshVpnService : VpnService() {
             false
         }
         if (!hevOk) {
-            failStart(node.id, "Could not start the VPN tunnel.")
+            failStart(node.id, START_FAILED_ERROR)
             return
         }
         hevStarted = true
@@ -462,7 +535,7 @@ class MeshVpnService : VpnService() {
             }
         }
         if (!hevAlive) {
-            failStart(node.id, "Could not start the VPN tunnel.")
+            failStart(node.id, START_FAILED_ERROR)
             return
         }
         if (node.kind == "warp") {
@@ -476,6 +549,10 @@ class MeshVpnService : VpnService() {
                     readyState,
                     if (pinned) PINNED_PEER_READY_TIMEOUT_MS else AETHER_READY_TIMEOUT_MS,
                 )
+            if (startAborted()) {
+                stopEngineInternal(closeTun = true)
+                return
+            }
             if (!ready && pinned) {
                 // Saved gateway is stale or rejected us. Drop the pin and scan
                 // fresh on the same loopback port the core already points at.
@@ -484,7 +561,7 @@ class MeshVpnService : VpnService() {
                 val freshPort = try {
                     spawnAether(node, binary, warpCountry, allowPeer = false, preferredPort = aetherPort)
                 } catch (err: Throwable) {
-                    failStart(node.id, "Could not start Aether WARP: ${redact(err.message ?: "unknown error")}")
+                    failStart(node.id, aetherSpawnFailure(err))
                     return
                 }
                 proc = aetherProcess
@@ -492,6 +569,10 @@ class MeshVpnService : VpnService() {
                 readyState = aetherReadyState
                 ready = proc != null && readyState != null &&
                     waitForAetherListening(proc, readyState, AETHER_READY_TIMEOUT_MS)
+                if (startAborted()) {
+                    stopEngineInternal(closeTun = true)
+                    return
+                }
             }
             if (!ready || proc == null || port == null) {
                 failStart(node.id, aetherStartFailure(proc))
@@ -507,6 +588,10 @@ class MeshVpnService : VpnService() {
                 rememberAetherPinnedPeer(File(filesDir, "aether"), pinnedCountry)
             }
         }
+        if (startAborted()) {
+            stopEngineInternal(closeTun = true)
+            return
+        }
         engineAlive = true
         activeNodeId = node.id
         updateNotification(getString(R.string.notif_text_connected))
@@ -518,7 +603,7 @@ class MeshVpnService : VpnService() {
             }
             if (version.isNotEmpty()) Log.d("MeshCore", version)
         }
-        EngineBus.started(node.id)
+        EngineBus.started(node.id, startToken)
         // Aether may have logged its exit before the controller was ready.
         if (node.kind == "warp") {
             val colo = lastAetherColo
@@ -533,7 +618,7 @@ class MeshVpnService : VpnService() {
         aetherStopping = true
         stopEngineInternal(closeTun = true)
         runningNodeId = null
-        EngineBus.failed(nodeId, message)
+        EngineBus.failed(nodeId, message, engineStartToken)
         finishService(null)
     }
 
@@ -598,7 +683,7 @@ class MeshVpnService : VpnService() {
             (!File(applicationInfo.nativeLibraryDir, "libpsiphon.so").exists() ||
                 !File(applicationInfo.nativeLibraryDir, "liblyrebird.so").exists())
         ) {
-            throw IllegalStateException("Aether Psiphon helper is missing in this build. Reinstall Mesh VPN or use NL, GB, FI, US or IR.")
+            throw IllegalStateException(AETHER_PSIPHON_MISSING_ERROR)
         }
         val aetherDir = File(filesDir, "aether").apply { mkdirs() }
         // Warm connects reuse the last good MASQUE gateway for the same
@@ -617,6 +702,14 @@ class MeshVpnService : VpnService() {
         lastAetherCountry = null
         synchronized(aetherLogLock) { aetherLines.clear() }
         val config = File(aetherDir, "warp-masque.toml")
+        // --no-data-check drops Aether's own end-to-end data-plane probes on
+        // both the MASQUE and the inner WireGuard side (about 755ms plus 410ms
+        // on a warm connect). They ask the tunnel what --exit-loc already
+        // asks: the exit check is an HTTP request through the finished tunnel
+        // and runs before the socks5 line, so a gateway that cannot carry
+        // traffic never serves. The controller's trace probe still verifies
+        // real traffic and the exact exit country before status becomes
+        // connected.
         val args = mutableListOf(
             binary.absolutePath,
             // gool = WireGuard inside MASQUE.
@@ -624,6 +717,7 @@ class MeshVpnService : VpnService() {
             "--turbo",
             "-4",
             "--quick-reconnect",
+            "--no-data-check",
             "--exit-loc",
             exitCountry,
         )
@@ -696,7 +790,8 @@ class MeshVpnService : VpnService() {
         if (aetherProcess !== proc || aetherNodeId != nodeId || runningNodeId != nodeId) return
         if (!aetherListening || !engineAlive || aetherDropSent) return
         aetherDropSent = true
-        EngineBus.dropped(nodeId, "Aether WARP stopped unexpectedly (exit $exitCode).")
+        Log.w("MeshCore", "Aether WARP exited with code $exitCode")
+        EngineBus.dropped(nodeId, WARP_STOPPED_ERROR)
     }
 
     private fun rememberAetherLine(line: String) {
@@ -715,19 +810,31 @@ class MeshVpnService : VpnService() {
         return redactTail(joined, 600)
     }
 
+    private fun aetherSpawnFailure(err: Throwable): String {
+        // I surface the missing-helper error exactly; other spawn failures get
+        // a short public line and the raw detail goes to logcat.
+        return if (err.message == AETHER_PSIPHON_MISSING_ERROR) {
+            AETHER_PSIPHON_MISSING_ERROR
+        } else {
+            Log.w("MeshCore", "Aether spawn failed: ${redact(err.message ?: "unknown error")}")
+            WARP_UNREACHABLE_ERROR
+        }
+    }
+
     private fun aetherStartFailure(proc: Process?): String {
         val tail = aetherTail()
-        val base = if (proc != null && !proc.isAlive) {
+        if (tail.isNotEmpty()) Log.w("MeshCore", "Aether tail: ${redactTail(tail, 400)}")
+        return if (proc != null && !proc.isAlive) {
             val code = try {
                 proc.exitValue()
             } catch (_: Throwable) {
                 -1
             }
-            "Aether WARP stopped unexpectedly (exit $code)."
+            Log.w("MeshCore", "Aether WARP exited with code $code before listening")
+            WARP_STOPPED_ERROR
         } else {
-            "Aether WARP did not start in time."
+            WARP_UNREACHABLE_ERROR
         }
-        return if (tail.isEmpty()) base else "$base $tail"
     }
 
     private fun waitForAetherListening(proc: Process, readyState: AetherReadyState, timeoutMs: Long): Boolean {
@@ -808,8 +915,8 @@ class MeshVpnService : VpnService() {
         }
     }
 
-    private fun finishService(stoppedId: String?) {
-        notifyStoppedOnce(stoppedId)
+    private fun finishService(stoppedId: String?, token: Long = engineStartToken) {
+        notifyStoppedOnce(stoppedId, token)
         try {
             if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {
@@ -818,10 +925,10 @@ class MeshVpnService : VpnService() {
         stopSelf()
     }
 
-    private fun notifyStoppedOnce(nodeId: String?) {
+    private fun notifyStoppedOnce(nodeId: String?, token: Long = engineStartToken) {
         if (stoppedNotified) return
         stoppedNotified = true
-        EngineBus.stopped(nodeId)
+        EngineBus.stopped(nodeId, token)
     }
 
     // ---- foreground notification ------------------------------------------

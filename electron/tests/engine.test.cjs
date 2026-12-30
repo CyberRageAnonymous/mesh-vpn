@@ -33,6 +33,8 @@ const {
   usesPsiphon,
   usesPlainMasque,
   findPsiphonBinary,
+  PEER_FRESH_MS,
+  forgetPinnedPeer,
 } = require("../lib/aether.cjs");
 
 const UUID = "11111111-2222-3333-4444-555555555555";
@@ -86,6 +88,7 @@ test("TUN config has the right inbound, TLS and DNS settings", () => {
   assert.equal(cfg.inbounds[0].auto_route, true);
   assert.equal(cfg.inbounds[0].strict_route, true);
   assert.equal(cfg.inbounds[0].address, "172.19.0.1/30");
+  assert.equal(cfg.inbounds[0].mtu, 1280);
   assert.equal(cfg.outbounds[0].type, "vless");
   assert.equal(cfg.outbounds[0].server, "edge.example.workers.dev");
   assert.equal(cfg.outbounds[0].server_port, 443);
@@ -97,7 +100,8 @@ test("TUN config has the right inbound, TLS and DNS settings", () => {
   assert.equal(cfg.outbounds[0].transport.type, "ws");
   assert.equal(cfg.outbounds[0].transport.path, "/mesh");
   assert.equal(cfg.outbounds[0].transport.headers.Host, "edge.example.workers.dev");
-  assert.equal(cfg.dns.servers[0].server, "1.1.1.1");
+  // Relays resolve through Google because Workers block Cloudflare IPs.
+  assert.equal(cfg.dns.servers[0].server, "8.8.8.8");
   assert.equal(cfg.dns.servers[0].detour, "proxy");
   assert.equal(cfg.dns.final, "remote");
   assert.equal(cfg.dns.strategy, "ipv4_only");
@@ -107,6 +111,37 @@ test("TUN config has the right inbound, TLS and DNS settings", () => {
   assert.equal(cfg.inbounds.length, 1);
   assert.deepEqual(cfg.route.rules, [
     { action: "hijack-dns", port: 53 },
+    { action: "sniff", network: "tcp", port: [443, 853] },
+    {
+      action: "reject",
+      network: "tcp",
+      port: [443, 853],
+      domain_suffix: [
+        "cloudflare-dns.com",
+        "one.one.one.one",
+        "dns.quad9.net",
+        "opendns.com",
+        "dns.adguard.com",
+        "dns.adguard-dns.com",
+        "dns.nextdns.io",
+        "dns.controld.com",
+      ],
+    },
+    {
+      action: "reject",
+      network: "tcp",
+      port: [443, 853],
+      ip_cidr: [
+        "1.1.1.1/32",
+        "1.0.0.1/32",
+        "9.9.9.9/32",
+        "149.112.112.112/32",
+        "208.67.222.222/32",
+        "208.67.220.220/32",
+        "94.140.14.14/32",
+        "94.140.15.15/32",
+      ],
+    },
     { ip_is_private: true, outbound: "direct" },
     { network: "udp", action: "reject" },
     { ip_version: 6, action: "reject" },
@@ -130,12 +165,13 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   });
   assert.equal(relay.route.auto_detect_interface, true);
   assert.equal(relay.route.find_process, undefined);
-  assert.deepEqual(relay.route.rules, [
-    { action: "hijack-dns", port: 53 },
+  assert.deepEqual(relay.route.rules.slice(0, 1), [{ action: "hijack-dns", port: 53 }]);
+  assert.deepEqual(relay.route.rules.slice(4), [
     { ip_is_private: true, outbound: "direct" },
     { network: "udp", action: "reject" },
     { ip_version: 6, action: "reject" },
   ]);
+  assert.ok(checkConfig(relay).ok);
 
   const warp = buildConfig(
     warpNode,
@@ -143,6 +179,7 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
     { proxyOnly: false, aetherPort: 19876, probePort: 19878, clashPort: 19099, clashSecret: "test-secret" },
   );
   assert.equal(warp.inbounds.length, 2);
+  assert.equal(warp.inbounds[0].mtu, 1280);
   assert.equal(warp.inbounds[1].tag, "mixed-in");
   assert.equal(warp.inbounds[1].listen_port, 19878);
   assert.equal(warp.route.auto_detect_interface, true);
@@ -153,7 +190,8 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   });
   assert.deepEqual(warp.route.rules[1], { action: "hijack-dns", port: 53 });
   assert.deepEqual(warp.route.rules[2], { ip_is_private: true, outbound: "direct" });
-  assert.deepEqual(warp.route.rules[3], { ip_version: 6, action: "reject" });
+  assert.deepEqual(warp.route.rules[3], { network: "udp", port: 443, action: "reject" });
+  assert.deepEqual(warp.route.rules[4], { ip_version: 6, action: "reject" });
   assert.equal(warp.dns.strategy, "ipv4_only");
   const check = checkConfig(warp);
   assert.equal(check.ok, true, check.output);
@@ -170,9 +208,67 @@ test("TUN config adds a loopback probe inbound and keeps Aether traffic direct",
   assert.deepEqual(proxy.route.rules, [
     { action: "hijack-dns", port: 53 },
     { ip_is_private: true, outbound: "direct" },
+    { network: "udp", port: 443, action: "reject" },
     { ip_version: 6, action: "reject" },
   ]);
   assert.equal(checkConfig(proxy).ok, true);
+});
+
+test("WARP rejects QUIC but keeps other UDP path available", () => {
+  const cfg = buildConfig(
+    warpNode,
+    { killSwitch: true, dns: "cloudflare" },
+    { proxyOnly: false, aetherPort: 19876, proxyPort: 17890, clashPort: 19099, clashSecret: "test-secret" },
+  );
+  assert.deepEqual(cfg.route.rules.slice(1), [
+    { action: "hijack-dns", port: 53 },
+    { ip_is_private: true, outbound: "direct" },
+    { network: "udp", port: 443, action: "reject" },
+    { ip_version: 6, action: "reject" },
+  ]);
+  // No blanket UDP reject for WARP.
+  assert.equal(cfg.route.rules.some((r) => r.network === "udp" && !r.port && r.action === "reject"), false);
+});
+
+test("relay rejects all UDP because Workers are TCP-only", () => {
+  const cfg = buildConfig(node, { killSwitch: true, dns: "cloudflare" }, { proxyOnly: true, proxyPort: 17890, clashPort: 19099, clashSecret: "test-secret" });
+  assert.deepEqual(cfg.route.rules, [
+    { action: "hijack-dns", port: 53 },
+    { action: "sniff", network: "tcp", port: [443, 853] },
+    {
+      action: "reject",
+      network: "tcp",
+      port: [443, 853],
+      domain_suffix: [
+        "cloudflare-dns.com",
+        "one.one.one.one",
+        "dns.quad9.net",
+        "opendns.com",
+        "dns.adguard.com",
+        "dns.adguard-dns.com",
+        "dns.nextdns.io",
+        "dns.controld.com",
+      ],
+    },
+    {
+      action: "reject",
+      network: "tcp",
+      port: [443, 853],
+      ip_cidr: [
+        "1.1.1.1/32",
+        "1.0.0.1/32",
+        "9.9.9.9/32",
+        "149.112.112.112/32",
+        "208.67.222.222/32",
+        "208.67.220.220/32",
+        "94.140.14.14/32",
+        "94.140.15.15/32",
+      ],
+    },
+    { ip_is_private: true, outbound: "direct" },
+    { network: "udp", action: "reject" },
+    { ip_version: 6, action: "reject" },
+  ]);
 });
 
 test("google DNS and kill switch off are reflected in config", () => {
@@ -244,7 +340,7 @@ test("missing Aether binary reports a clear connect error", (t) => {
   const originalExists = fs.existsSync;
   fs.existsSync = () => false;
   t.after(() => { fs.existsSync = originalExists; });
-  assert.throws(() => findAetherBinary(), /Aether WARP engine is missing\. Reinstall Mesh VPN or add a relay\./);
+  assert.throws(() => findAetherBinary(), /WARP engine is missing\. Reinstall Mesh VPN or add a relay\./);
 });
 
 test("WARP config routes through Aether SOCKS5 and passes sing-box check for TUN and proxy-only", () => {
@@ -289,6 +385,7 @@ test("Aether args, paths and WARP timeout match the contract", (t) => {
     "--turbo",
     "-4",
     "--quick-reconnect",
+    "--no-data-check",
     "--exit-loc",
     "GB",
     "--nat64",
@@ -329,7 +426,7 @@ test("Aether args, paths and WARP timeout match the contract", (t) => {
   assert.equal(masqueConfigPath("/tmp/mesh"), path.join("/tmp/mesh", "aether", "warp-masque.toml"));
   assert.equal(lastConnPath("/tmp/mesh"), path.join("/tmp/mesh", "aether", "warp-masque-lastconn.toml"));
   assert.equal(WARP_READY_TIMEOUT_MS, 90000);
-  assert.equal(PEER_READY_TIMEOUT_MS, 12000);
+  assert.equal(PEER_READY_TIMEOUT_MS, 6500);
   const peerArgs = buildAetherArgs({
     port: 19876,
     configPath: "/tmp/mesh/aether/warp-masque.toml",
@@ -337,8 +434,14 @@ test("Aether args, paths and WARP timeout match the contract", (t) => {
     peer: "162.159.199.1:8443",
   });
   assert.equal(peerArgs[peerArgs.indexOf("--peer") + 1], "162.159.199.1:8443");
-  assert.equal(peerArgs[peerArgs.indexOf("--startup-secs") + 1], "8");
+  assert.equal(peerArgs[peerArgs.indexOf("--startup-secs") + 1], "6");
   assert.equal(peerArgs[peerArgs.indexOf("--exit-loc") + 1], "IR");
+  // Every exit keeps the end-to-end exit check and drops only Aether's
+  // duplicate data-plane probes, which is where the warm-connect time went.
+  for (const variant of [args, psiphonArgs, irArgs, defaultArgs, peerArgs]) {
+    assert.equal(variant.includes("--no-data-check"), true);
+    assert.equal(variant[variant.indexOf("--exit-loc") + 1].length, 2);
+  }
   assert.throws(
     () => buildAetherArgs({ port: 19876, configPath: "x", country: "IR", peer: "not-an-ip:443" }),
     /Aether peer must be an ip:port address/,
@@ -361,8 +464,14 @@ test("Aether args, paths and WARP timeout match the contract", (t) => {
     fs.writeFileSync(lastConnPath(dir), 'peer = "162.159.199.1:8443"\n');
     assert.equal(readLastPeer(dir), "162.159.199.1:8443");
     assert.equal(peerStatePath(dir), path.join(dir, "aether", "mesh-peer.json"));
-    // No sidecar yet means no pin, so an upgrade can't reuse a stale gateway.
-    assert.equal(readPinnedPeer(dir, "NL"), null);
+    // A fresh lastconn without a sidecar still pins. An old one never does.
+    const now = Date.now();
+    assert.equal(readPinnedPeer(dir, "NL", now), "162.159.199.1:8443");
+    assert.equal(readPinnedPeer(dir, "NL", now + PEER_FRESH_MS + 1000), null);
+    fs.utimesSync(lastConnPath(dir), new Date(now - PEER_FRESH_MS - 1000), new Date(now - PEER_FRESH_MS - 1000));
+    assert.equal(readPinnedPeer(dir, "NL", now), null);
+    fs.writeFileSync(lastConnPath(dir), 'peer = "162.159.199.1:8443"\n');
+    assert.equal(readPinnedPeer(dir, "NL", now), "162.159.199.1:8443");
     assert.equal(rememberPinnedPeer(dir, "NL"), "162.159.199.1:8443");
     assert.equal(readPinnedPeer(dir, "NL"), "162.159.199.1:8443");
     assert.equal(readPinnedPeer(dir, "IR"), null);
@@ -370,17 +479,21 @@ test("Aether args, paths and WARP timeout match the contract", (t) => {
     assert.equal(readPinnedPeer(dir, "NL"), null);
     assert.equal(rememberPinnedPeer(dir, "IR"), "162.159.199.2:8443");
     assert.equal(readPinnedPeer(dir, "IR"), "162.159.199.2:8443");
+    // A failed pin clears both the sidecar and lastconn so the retry is fresh.
+    forgetPinnedPeer(dir);
+    assert.equal(readLastPeer(dir), null);
+    assert.equal(readPinnedPeer(dir, "IR"), null);
     fs.writeFileSync(lastConnPath(dir), "x".repeat(5000));
     assert.equal(readLastPeer(dir), null);
   }
   assert.throws(() => buildAetherArgs({ port: 0, configPath: "x" }), /valid loopback SOCKS port/);
   assert.throws(
     () => buildAetherArgs({ port: 19876, configPath: "x", country: "DE" }),
-    /Aether Psiphon helper is missing\. Reinstall Mesh VPN or use NL, GB, FI, US or IR\./,
+    /WARP helper is missing\. Reinstall Mesh VPN or pick NL, GB, FI, US or IR\./,
   );
   assert.throws(
     () => buildAetherArgs({ port: 19876, configPath: "x", country: "RU" }),
-    /WARP exit country must be one of NL, GB, FI, US, IR, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
+    /Choose a supported WARP exit country\./,
   );
 });
 
@@ -468,7 +581,7 @@ test("Engine start rejects an unsupported WARP exit country", async () => {
   const engine = new Engine({ dataDir: os.tmpdir() });
   await assert.rejects(
     () => engine.start({ node: warpNode, settings: { warpCountry: "RU" } }),
-    /WARP exit country must be one of NL, GB, FI, US, IR, DE, FR, SE, PL, ES, IT, AT, CH, BE, CZ, DK, NO, RO, IE, LT, RS, CA, AU, SG, JP, IN, ID\./,
+    /Choose a supported WARP exit country\./,
   );
 });
 
@@ -492,6 +605,8 @@ const config = JSON.parse(fs.readFileSync(args[args.indexOf("-c") + 1], "utf8"))
 const port = Number(config.experimental.clash_api.external_controller.split(":")[1]);
 const marker = process.env.MESH_FAKE_CORE_MARKER;
 if (marker) fs.writeFileSync(marker, process.argv[1]);
+const spawnMarker = process.env.MESH_FAKE_CORE_SPAWN_MARKER;
+if (spawnMarker) fs.writeFileSync(spawnMarker, String(Date.now()));
 const server = http.createServer((req, res) => {
   if (req.url === "/version" || req.url === "/connections") {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -512,6 +627,17 @@ exec sleep 5
 const AETHER_EXIT_3 = `#!/bin/sh
 echo "aether failed to start" >&2
 exit 3
+`;
+
+// Stands in for an Aether that is ready the moment it starts, so a fixed wait
+// in front of the core shows up in the spawn timestamps instead of hiding
+// behind a real handshake.
+const AETHER_FAST_READY = `#!/usr/bin/env node
+const fs = require("node:fs");
+const marker = process.env.MESH_AETHER_SPAWN_MARKER;
+if (marker) fs.writeFileSync(marker, String(Date.now()));
+process.stdout.write("[+] socks5 server listening on 127.0.0.1:1080\\n");
+setInterval(() => {}, 60000);
 `;
 
 function fakeLinuxTun(overrides = {}) {
@@ -538,10 +664,8 @@ test("TUNSETIFF failure reports admin rights instead of Aether SIGTERM", { skip:
   await assert.rejects(
     () => engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: false, clashPort: 19091 }),
     (err) => {
-      assert.match(err.message, /Tunnel needs admin rights/);
-      assert.match(err.message, /TUNSETIFF/);
-      assert.doesNotMatch(err.message, /SIGTERM/);
-      assert.doesNotMatch(err.message, /stopped before the tunnel was ready/);
+      assert.equal(err.message, "Tunnel needs admin rights once. Approve the prompt or use proxy-only mode.");
+      assert.doesNotMatch(err.message, /TUNSETIFF|SIGTERM|stopped before the tunnel was ready/);
       return true;
     },
   );
@@ -605,9 +729,8 @@ test("Failed TUN elevation reports admin rights and the setup failure", { skip: 
   await assert.rejects(
     () => engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: false, clashPort: 19093 }),
     (err) => {
-      assert.match(err.message, /Tunnel needs admin rights/);
-      assert.match(err.message, /Permission prompt was dismissed/);
-      assert.doesNotMatch(err.message, /SIGTERM/);
+      assert.equal(err.message, "Tunnel needs admin rights once. Approve the prompt or use proxy-only mode.");
+      assert.doesNotMatch(err.message, /Permission prompt was dismissed|SIGTERM/);
       return true;
     },
   );
@@ -664,7 +787,7 @@ test("Aether early exit reports its own exit code, not SIGTERM", { skip: process
   await assert.rejects(
     () => engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: false, clashPort: 19095 }),
     (err) => {
-      assert.match(err.message, /Aether WARP stopped before the tunnel was ready \(exit 3\)/);
+      assert.equal(err.message, "WARP engine stopped before the tunnel was ready.");
       assert.doesNotMatch(err.message, /SIGTERM/);
       return true;
     },
@@ -688,11 +811,41 @@ test("WARP timeout with Aether alive reports did not start in time", { skip: pro
   await assert.rejects(
     () => engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: false, clashPort: 19096 }),
     (err) => {
-      assert.match(err.message, /Aether WARP did not start in time/);
+      assert.equal(err.message, "WARP did not start in time. Try again.");
       assert.doesNotMatch(err.message, /SIGTERM/);
       return true;
     },
   );
   assert.equal(engine.child, null);
   assert.equal(engine.aetherChild, null);
+});
+
+test("Aether and the core start together with no fixed head start", { skip: process.platform === "win32" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-head-start-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir);
+  const aetherMarker = path.join(dir, "aether-spawn.txt");
+  const coreMarker = path.join(dir, "core-spawn.txt");
+  const aether = writeScript(binDir, "aether", AETHER_FAST_READY);
+  const singBox = writeScript(binDir, "sing-box", FAKE_CORE_SERVER);
+  withEnv(t, "MESH_SINGBOX_PATH", singBox);
+  withEnv(t, "MESH_AETHER_PATH", aether);
+  withEnv(t, "MESH_AETHER_SPAWN_MARKER", aetherMarker);
+  withEnv(t, "MESH_FAKE_CORE_SPAWN_MARKER", coreMarker);
+  withEnv(t, "MESH_CLASH_PORT", "19181");
+  const engine = new Engine({ dataDir: dir, linuxTun: fakeLinuxTun() });
+  t.after(() => engine.stop());
+
+  const meta = await engine.start({ node: warpNode, settings: { warpCountry: "NL" }, proxyOnly: true });
+  assert.equal(meta.mode, "proxy");
+  assert.equal(engine.isRunning(), true);
+  const aetherAt = Number(fs.readFileSync(aetherMarker, "utf8"));
+  const coreAt = Number(fs.readFileSync(coreMarker, "utf8"));
+  assert.ok(Number.isFinite(aetherAt) && aetherAt > 0, "the fake Aether never started");
+  assert.ok(Number.isFinite(coreAt) && coreAt > 0, "the fake core never started");
+  // The core used to sit behind a fixed 300ms Aether head start. It has to
+  // boot alongside Aether now, well inside that window.
+  const gap = coreAt - aetherAt;
+  assert.ok(gap < 250, `the core started ${gap}ms after Aether`);
 });
